@@ -1,0 +1,8 @@
+name = "loopcast-api"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "loopcast-db"
+database_id = "<YOUR_D1_DATABASE_ID>"
