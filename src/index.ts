@@ -1,5 +1,5 @@
 export interface Env {
-  DB: D1Database;
+  DB: loopcast-db;
   MEDIA_BUCKET?: R2Bucket;
 }
 
