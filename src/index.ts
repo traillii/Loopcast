@@ -259,3 +259,33 @@ export default {
     }
   },
 };
+
+
+import { runScheduleCron, runYoutubeLoopbackCron } from "./cron";
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 除錯/驗收用：建議上線後加 Bearer token 保護
+    if (request.method === "POST" && url.pathname === "/api/cron/run") {
+      const mode = url.searchParams.get("mode") || "all";
+      const out: Record<string, unknown> = {};
+      if (mode === "all" || mode === "schedule") out.schedule = await runScheduleCron(env, nowSec);
+      if (mode === "all" || mode === "loopback") out.loopback = await runYoutubeLoopbackCron(env, nowSec);
+      return json(out);
+    }
+
+    // ...保留你原本的 /api/bootstrap、/api/render 等路由
+  },
+
+  async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (event.cron === "0 2 * * *") {
+      ctx.waitUntil(runYoutubeLoopbackCron(env, nowSec));
+    } else {
+      ctx.waitUntil(runScheduleCron(env, nowSec));
+    }
+  },
+};
