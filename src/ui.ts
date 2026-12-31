@@ -51,6 +51,14 @@ code{background:#eef2ef;padding:2px 6px;border-radius:6px;word-break:break-all}
 .badge{font-size:12px;font-weight:900;padding:3px 9px;border-radius:99px;background:#e6fcf5;color:#087f5b}
 .badge.off{background:#f1f3f1;color:#5b6a60}
 #msg{color:#087f5b;font-weight:700}
+.modal-backdrop{position:fixed;inset:0;background:rgba(23,33,27,.45);display:flex;align-items:flex-start;justify-content:center;padding:24px;z-index:50;overflow:auto}
+.modal{background:#fff;border-radius:18px;padding:20px;max-width:560px;width:100%;box-sizing:border-box}
+.modal h2{margin:0 0 6px}
+.edit-media{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.edit-media figure{margin:0;text-align:center}
+.edit-media img{width:72px;height:72px;object-fit:cover;border-radius:10px;border:1px solid #cfd8d1;display:block}
+.edit-media button{padding:2px 8px;margin-top:4px}
+#editError{color:#c92a2a;font-weight:700;min-height:20px}
 @media(max-width:900px){.grid{grid-template-columns:repeat(2,1fr)}.stats{grid-template-columns:repeat(2,1fr)}h1{font-size:30px}}
 </style></head><body>
 <header>
@@ -175,11 +183,43 @@ code{background:#eef2ef;padding:2px 6px;border-radius:6px;word-break:break-all}
 <p>MCP endpoint: <code id="mcpEndpoint"></code> <button data-copy="mcpEndpoint">Copy</button></p>
 <p>REST create post: <code id="restEndpoint"></code> <button data-copy="restEndpoint">Copy</button></p>
 <p>Auth header: <code>x-api-key: YOUR_API_KEY</code></p>
-<p class="sub">Images: register an external URL first (preferred): <code>POST /api/media/url</code> with <code>{"url":"https://…","alt":"…"}</code> — Loopcast stores only the link. Or upload to KV fallback: <code>POST /api/media</code> (multipart file, same key). Then create the post with <code>media_ids</code>. MCP tools: create_post, list_queue, reschedule_post, publish_due, get_logs, get_post_status, get_receipt, get_daily_report, collect_metrics. Your agent submits content, you approve it here, Loopcast publishes at the scheduled time and your agent reads the receipt back.</p>
+<p class="sub">Images: register an external URL first (preferred): <code>POST /api/media/url</code> with <code>{"url":"https://…","alt":"…"}</code> — Loopcast stores only the link. Or upload to KV fallback: <code>POST /api/media</code> (multipart file, same key). Then create the post with <code>media_ids</code>. MCP tools: create_post, list_queue, reschedule_post, update_post, delete_post, publish_due, get_logs, get_post_status, get_receipt, get_daily_report, collect_metrics. Your agent submits content, you approve it here, Loopcast publishes at the scheduled time and your agent reads the receipt back.</p>
 </div>
 </section>
 
 </main>
+
+<div class="modal-backdrop" id="editModal" style="display:none">
+<div class="modal">
+<h2>Edit post</h2>
+<p class="sub">Published posts cannot be edited or deleted. Saving content changes may send the post back to the approval queue, depending on your approval mode.</p>
+<label for="editTitle">Title</label>
+<input type="text" id="editTitle">
+<label for="editBody">Body</label>
+<textarea id="editBody"></textarea>
+<label>Channels</label>
+<div class="checks" id="editChannels">
+<label><input type="checkbox" name="editChannel" value="bluesky"> Bluesky</label>
+<label><input type="checkbox" name="editChannel" value="threads"> Threads</label>
+<label><input type="checkbox" name="editChannel" value="x"> X</label>
+<label><input type="checkbox" name="editChannel" value="instagram"> Instagram</label>
+<label><input type="checkbox" name="editChannel" value="facebook"> Facebook</label>
+<label><input type="checkbox" name="editChannel" value="tiktok"> TikTok</label>
+<label><input type="checkbox" name="editChannel" value="xiaohongshu"> Xiaohongshu</label>
+<label><input type="checkbox" name="editChannel" value="manual"> Manual</label>
+</div>
+<label>Images</label>
+<div class="edit-media" id="editMedia"></div>
+<label for="editWhen">Scheduled at (your local time)</label>
+<input type="datetime-local" id="editWhen">
+<div id="editError"></div>
+<div class="bar">
+<button class="primary" id="editSaveBtn">Save changes</button>
+<button id="editCancelBtn">Cancel</button>
+</div>
+</div>
+</div>
+
 <script>
 var posts=[];
 var addedUrlMedia=[];
@@ -247,8 +287,80 @@ function thumbsEl(p,big){
  });
  return wrap;
 }
+var editPostId=null;
+var editMediaIds=[];
+function editable(p){return p.status!=='published'&&p.status!=='publishing'}
+function editDeleteRow(p,small){
+ if(!editable(p))return null;
+ var row=document.createElement('div');row.className='row';row.style.marginTop='6px';
+ var ed=document.createElement('button');ed.textContent='Edit';ed.draggable=false;
+ var del=document.createElement('button');del.className='danger';del.textContent='Delete';del.draggable=false;
+ if(small){ed.style.padding='4px 10px';del.style.padding='4px 10px'}
+ [ed,del].forEach(function(b){
+  b.addEventListener('mousedown',function(e){e.stopPropagation()});
+  b.addEventListener('dragstart',function(e){e.preventDefault();e.stopPropagation()});
+ });
+ ed.addEventListener('click',function(e){e.stopPropagation();openEdit(p)});
+ del.addEventListener('click',function(e){e.stopPropagation();deletePostUi(p)});
+ row.appendChild(ed);row.appendChild(del);
+ return row;
+}
+function renderEditMedia(){
+ var wrap=$('editMedia');wrap.innerHTML='';
+ if(!editMediaIds.length){wrap.innerHTML='<span class="empty">No images attached.</span>';return}
+ editMediaIds.forEach(function(mid){
+  var fig=document.createElement('figure');
+  var img=document.createElement('img');img.src='/api/media/'+mid;img.alt='attached image';
+  var rm=document.createElement('button');rm.className='danger';rm.textContent='Remove';
+  rm.addEventListener('click',function(){
+   editMediaIds=editMediaIds.filter(function(x){return x!==mid});
+   renderEditMedia();
+  });
+  fig.appendChild(img);fig.appendChild(rm);wrap.appendChild(fig);
+ });
+}
+function openEdit(p){
+ editPostId=p.id;
+ editMediaIds=(p.media_ids||[]).slice();
+ $('editTitle').value=p.title||'';
+ $('editBody').value=p.body||'';
+ document.querySelectorAll('input[name=editChannel]').forEach(function(c){
+  c.checked=(p.channels||[]).indexOf(c.value)>=0;
+ });
+ var d=new Date(p.scheduled_at);
+ d.setMinutes(d.getMinutes()-d.getTimezoneOffset());
+ $('editWhen').value=d.toISOString().slice(0,16);
+ $('editError').textContent='';
+ renderEditMedia();
+ $('editModal').style.display='flex';
+}
+function closeEdit(){
+ editPostId=null;editMediaIds=[];
+ $('editModal').style.display='none';
+}
+async function saveEdit(){
+ if(!editPostId)return;
+ var channels=Array.prototype.slice.call(document.querySelectorAll('input[name=editChannel]:checked')).map(function(c){return c.value});
+ if(!channels.length){$('editError').textContent='Pick at least one channel.';return}
+ if(!$('editWhen').value){$('editError').textContent='Pick a scheduled time.';return}
+ try{
+  var p=await (await api('/api/posts/'+editPostId,{method:'PATCH',headers:{'content-type':'application/json'},
+   body:JSON.stringify({title:$('editTitle').value,body:$('editBody').value,channels:channels,
+    media_ids:editMediaIds,scheduled_at:new Date($('editWhen').value).toISOString(),source:'ui'})})).json();
+  closeEdit();
+  setMsg('Post updated ('+p.status+').'+(p.status==='pending_approval'?' It is back in the approval queue.':''));
+  await loadAll();
+ }catch(e){$('editError').textContent=String(e.message||e)}
+}
+async function deletePostUi(p){
+ if(!confirm('Delete "'+p.title+'"? This cannot be undone.'))return;
+ try{
+  await api('/api/posts/'+p.id,{method:'DELETE'});
+  setMsg('Post deleted.');await loadAll();
+ }catch(e){setMsg(String(e.message||e))}
+}
 function cardEl(p){
- var c=document.createElement('div');c.className='card';c.draggable=true;
+ var c=document.createElement('div');c.className='card';c.draggable=editable(p);
  c.addEventListener('dragstart',function(e){e.dataTransfer.setData('text/plain',p.id)});
  var head=document.createElement('small');
  head.textContent=new Date(p.scheduled_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+' · '+(p.channels||[]).join(', ');
@@ -266,6 +378,7 @@ function cardEl(p){
   no.addEventListener('click',function(){switchTab('approval')});
   row.appendChild(ok);row.appendChild(no);c.appendChild(row);
  }
+ var edRow=editDeleteRow(p,true);if(edRow)c.appendChild(edRow);
  return c;
 }
 function renderCalendar(){
@@ -316,6 +429,7 @@ function renderApproval(){
   item.appendChild(head);item.appendChild(title);item.appendChild(body);
   var pv=thumbsEl(p,true);if(pv)item.appendChild(pv);
   item.appendChild(row);
+  var edRow=editDeleteRow(p,false);if(edRow)item.appendChild(edRow);
   list.appendChild(item);
  });
 }
@@ -503,6 +617,9 @@ $('createBtn').addEventListener('click',async function(){
  }catch(e){setMsg(String(e.message||e))}
 });
 $('saveSettingsBtn').addEventListener('click',saveSettings);
+$('editSaveBtn').addEventListener('click',saveEdit);
+$('editCancelBtn').addEventListener('click',closeEdit);
+$('editModal').addEventListener('click',function(e){if(e.target===$('editModal'))closeEdit()});
 $('collectBtn').addEventListener('click',collectMetricsNow);
 $('reportRefreshBtn').addEventListener('click',function(){loadReport().catch(function(e){$('reportMsg').textContent=String(e.message||e)})});
 (function init(){

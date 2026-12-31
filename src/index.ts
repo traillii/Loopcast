@@ -356,8 +356,15 @@ async function savePost(env, p) {
   return p;
 }
 async function deletePost(env, id) {
-  if (!env.DB) memory.posts = memory.posts.filter(p => p.id !== id);
+  const p = await getPost(env, id);
+  if (!p) return null;
+  if (p.status === 'published' || p.status === 'publishing') {
+    throw Object.assign(new Error('published post cannot be deleted (receipts are kept)'), { status: 409 });
+  }
+  if (!env.DB) memory.posts = memory.posts.filter(x => x.id !== id);
   else await env.DB.prepare('DELETE FROM posts WHERE id=?').bind(id).run();
+  await log(env, 'deleted', { title: p.title, status: p.status }, id);
+  return { ok: true, id };
 }
 async function log(env, action, detail, postId = null) {
   const row = { id: uid(), post_id: postId, action, detail: typeof detail === 'string' ? detail : JSON.stringify(detail || {}), created_at: now() };
@@ -450,6 +457,17 @@ function initialStatus(mode, body, source) {
   if (mode === 'manual') return 'pending_approval';
   return (source === 'ui' || source === 'human') ? 'scheduled' : 'pending_approval'; // review
 }
+async function validateMediaIds(env, ids) {
+  if (!Array.isArray(ids) || ids.some(x => typeof x !== 'string')) {
+    throw Object.assign(new Error('media_ids must be an array of media id strings (register via POST /api/media/url or upload via POST /api/media first)'), { status: 400 });
+  }
+  const unique = [...new Set(ids)];
+  if (unique.length > 4) throw Object.assign(new Error('at most 4 images per post'), { status: 400 });
+  for (const mid of unique) {
+    if (!(await getMediaMeta(env, mid))) throw Object.assign(new Error('unknown media id: ' + mid), { status: 400 });
+  }
+  return unique;
+}
 async function createPost(env, input, source = 'api') {
   const body = String(input.body || input.caption || '').trim();
   if (!body) throw Object.assign(new Error('body is required'), { status: 400 });
@@ -463,17 +481,7 @@ async function createPost(env, input, source = 'api') {
     : memory.posts.filter(x => x.created_at >= dayStart).length;
   if (todayCount >= cap) throw Object.assign(new Error('daily post cap reached (' + cap + ')'), { status: 429 });
   const channels = (Array.isArray(input.channels) ? input.channels : ['bluesky']).filter(c => CHANNELS.includes(c));
-  let mediaIds = [];
-  if (input.media_ids !== undefined) {
-    if (!Array.isArray(input.media_ids) || input.media_ids.some(x => typeof x !== 'string')) {
-      throw Object.assign(new Error('media_ids must be an array of media id strings (register via POST /api/media/url or upload via POST /api/media first)'), { status: 400 });
-    }
-    mediaIds = [...new Set(input.media_ids)];
-    if (mediaIds.length > 4) throw Object.assign(new Error('at most 4 images per post'), { status: 400 });
-    for (const mid of mediaIds) {
-      if (!(await getMediaMeta(env, mid))) throw Object.assign(new Error('unknown media id: ' + mid), { status: 400 });
-    }
-  }
+  const mediaIds = input.media_ids !== undefined ? await validateMediaIds(env, input.media_ids) : [];
   const p = {
     id: uid(),
     title: String(input.title || 'Untitled post').slice(0, 200),
@@ -495,11 +503,71 @@ async function reschedule(env, id, scheduled_at) {
   if (!scheduled_at) throw Object.assign(new Error('scheduled_at must be ISO 8601'), { status: 400 });
   const p = await getPost(env, id);
   if (!p) return null;
+  if (p.status === 'published' || p.status === 'publishing') {
+    throw Object.assign(new Error('published post cannot be rescheduled'), { status: 409 });
+  }
   p.scheduled_at = scheduled_at; p.updated_at = now();
   if (p.status === 'failed' || p.status === 'ready') { p.status = 'scheduled'; p.error = null; p.attempts = 0; }
   await savePost(env, p);
   await log(env, 'rescheduled', { title: p.title, scheduled_at }, p.id);
-  return p;
+  return decoratePost(p);
+}
+// Edit any subset of title/body/channels/media_ids/scheduled_at.
+// Published/publishing posts are immutable (409) so receipts stay truthful.
+// Content edits to a scheduled post re-run the approval policy, so an agent
+// cannot edit approved copy into something the human never saw.
+async function updatePost(env, id, input, source = 'api') {
+  input = input || {};
+  const p = await getPost(env, id);
+  if (!p) return null;
+  if (p.status === 'published' || p.status === 'publishing') {
+    throw Object.assign(new Error('published post cannot be edited'), { status: 409 });
+  }
+  const editable = ['title', 'body', 'caption', 'channels', 'media_ids', 'scheduled_at'];
+  if (!editable.some(f => input[f] !== undefined)) {
+    throw Object.assign(new Error('nothing to update: send title, body, channels, media_ids and/or scheduled_at'), { status: 400 });
+  }
+  const next = { ...p };
+  if (input.title !== undefined) {
+    next.title = String(input.title).trim().slice(0, 200);
+    if (!next.title) throw Object.assign(new Error('title must not be empty'), { status: 400 });
+  }
+  if (input.body !== undefined || input.caption !== undefined) {
+    next.body = String(input.body ?? input.caption).trim().slice(0, 5000);
+    if (!next.body) throw Object.assign(new Error('body must not be empty'), { status: 400 });
+  }
+  if (input.channels !== undefined) {
+    if (!Array.isArray(input.channels)) throw Object.assign(new Error('channels must be an array'), { status: 400 });
+    next.channels = [...new Set(input.channels.filter(c => CHANNELS.includes(c)))];
+    if (!next.channels.length) throw Object.assign(new Error('channels must include at least one known channel (' + CHANNELS.join(', ') + ')'), { status: 400 });
+  }
+  if (input.media_ids !== undefined) next.media_ids = await validateMediaIds(env, input.media_ids);
+  if (input.scheduled_at !== undefined) {
+    next.scheduled_at = validTime(input.scheduled_at);
+    if (!next.scheduled_at) throw Object.assign(new Error('scheduled_at must be ISO 8601'), { status: 400 });
+  }
+  const fields = ['title', 'body', 'channels', 'media_ids', 'scheduled_at']
+    .filter(f => JSON.stringify(next[f]) !== JSON.stringify(p[f]));
+  if (!fields.length) return decoratePost(p); // no-op edit: nothing changed, no log noise
+  const contentChanged = fields.some(f => f !== 'scheduled_at');
+  if (fields.includes('scheduled_at') && (next.status === 'failed' || next.status === 'ready')) {
+    next.status = 'scheduled'; next.error = null; next.attempts = 0; // reschedule-to-retry, as before
+  }
+  if (contentChanged && (next.status === 'scheduled'
+    || (next.status === 'rejected' && (input.source === 'ui' || input.source === 'human' || source === 'ui' || source === 'human')))) {
+    const settings = await getSettings(env);
+    next.status = initialStatus(settings.approval_mode, next.body, input.source || source);
+    if (next.status === 'pending_approval') next.approved_at = null;
+    next.reject_reason = null;
+  }
+  next.updated_at = now();
+  await savePost(env, next);
+  if (fields.length === 1 && fields[0] === 'scheduled_at') {
+    await log(env, 'rescheduled', { title: next.title, scheduled_at: next.scheduled_at }, next.id);
+  } else {
+    await log(env, 'edited', { title: next.title, fields, status: next.status }, next.id);
+  }
+  return decoratePost(next);
 }
 async function approvePost(env, id) {
   const p = await getPost(env, id);
@@ -729,6 +797,8 @@ const TOOLS = [
   { name: 'create_post', description: 'Create and schedule a post for the personal agent hub. For images, register an external image URL first via REST POST /api/media/url (preferred; Loopcast stores only the link) or upload via POST /api/media (KV fallback), then pass the returned ids as media_ids (max 4).', inputSchema: { type: 'object', properties: { title: { type: 'string' }, body: { type: 'string' }, channels: { type: 'array', items: { type: 'string' } }, scheduled_at: { type: 'string', description: 'ISO 8601 UTC' }, media_ids: { type: 'array', items: { type: 'string' }, description: 'Media ids from POST /api/media/url or POST /api/media, max 4' } }, required: ['body'] } },
   { name: 'list_queue', description: 'List scheduled and recent posts', inputSchema: { type: 'object', properties: {} } },
   { name: 'reschedule_post', description: 'Move a post to a new time', inputSchema: { type: 'object', properties: { id: { type: 'string' }, scheduled_at: { type: 'string' } }, required: ['id', 'scheduled_at'] } },
+  { name: 'update_post', description: 'Edit an unpublished post: any subset of title, body, channels, media_ids (max 4, from POST /api/media/url or /api/media), scheduled_at. Published posts cannot be edited. Content edits to a scheduled post re-run the approval policy and may return it to pending_approval.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' }, body: { type: 'string' }, channels: { type: 'array', items: { type: 'string' } }, scheduled_at: { type: 'string', description: 'ISO 8601 UTC' }, media_ids: { type: 'array', items: { type: 'string' }, description: 'Replacement media ids, max 4; empty array removes images' } }, required: ['id'] } },
+  { name: 'delete_post', description: 'Delete an unpublished post. Published posts cannot be deleted (receipts are kept).', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
   { name: 'publish_due', description: 'Publish all due posts now (connected channels only)', inputSchema: { type: 'object', properties: {} } },
   { name: 'get_logs', description: 'Read recent agent action logs', inputSchema: { type: 'object', properties: {} } },
   { name: 'get_post_status', description: 'Get one post status (pending_approval/scheduled/published/failed/rejected)', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
@@ -748,7 +818,9 @@ async function mcp(env, body) {
     let result;
     if (name === 'create_post') result = await createPost(env, args, 'mcp');
     else if (name === 'list_queue') result = await listPosts(env);
-    else if (name === 'reschedule_post') result = await reschedule(env, args.id, args.scheduled_at);
+    else if (name === 'reschedule_post') result = (await reschedule(env, args.id, args.scheduled_at)) || { error: 'not found' };
+    else if (name === 'update_post') result = (await updatePost(env, args.id, args, 'mcp')) || { error: 'not found' };
+    else if (name === 'delete_post') result = (await deletePost(env, args.id)) || { error: 'not found' };
     else if (name === 'publish_due') result = await publishDue(env);
     else if (name === 'get_logs') result = await listLogs(env);
     else if (name === 'get_post_status') { const p = await getPost(env, args.id); result = p ? { id: p.id, status: p.status, scheduled_at: p.scheduled_at, external_id: p.external_id, error: p.error, reject_reason: p.reject_reason, media_ids: p.media_ids, media_urls: p.media_urls } : { error: 'not found' }; }
@@ -896,7 +968,7 @@ export default {
     if (mediaFile && req.method === 'DELETE') {
       return (await deleteMedia(env, mediaFile[1])) ? json({ ok: true }) : json({ error: 'media not found' }, 404);
     }
-    if (url.pathname === '/mcp' && req.method === 'POST') return mcp(env, await req.json().catch(() => ({})));
+    if (url.pathname === '/mcp' && req.method === 'POST') return await mcp(env, await req.json().catch(() => ({})));
     if (url.pathname === '/api/posts' && req.method === 'GET') return json(await listPosts(env));
     if (url.pathname === '/api/posts' && req.method === 'POST') return json(await createPost(env, await req.json().catch(() => ({}))), 201);
     if (url.pathname === '/api/logs' && req.method === 'GET') return json(await listLogs(env));
@@ -937,11 +1009,14 @@ export default {
     const m = url.pathname.match(/^\/api\/posts\/([^/]+)$/);
     if (m && req.method === 'PATCH') {
       const body = await req.json().catch(() => ({}));
-      const p = await reschedule(env, m[1], body.scheduled_at);
+      const p = await updatePost(env, m[1], body, body.source || 'api');
       return p ? json(p) : json({ error: 'not found' }, 404);
     }
     if (m && req.method === 'GET') { const p = await getPost(env, m[1]); return p ? json(p) : json({ error: 'not found' }, 404); }
-    if (m && req.method === 'DELETE') { await deletePost(env, m[1]); await log(env, 'deleted', {}, m[1]); return json({ ok: true }); }
+    if (m && req.method === 'DELETE') {
+      const out = await deletePost(env, m[1]);
+      return out ? json(out) : json({ error: 'not found' }, 404);
+    }
     return json({ error: 'not found' }, 404);
     } catch (e) { return json({ error: String(e.message || e) }, e.status || 500); }
   },
