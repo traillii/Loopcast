@@ -1,11 +1,19 @@
 name = "loopcast"
 main = "src/index.ts"
-compatibility_date = "2026-12-01"
+compatibility_date = "2026-12-31"
+workers_dev = true
 
+# */5: publish due hub posts + legacy schedules. 02:00 UTC: YouTube loopback metrics.
 [triggers]
 crons = ["*/5 * * * *", "0 2 * * *"]
 
 [[d1_databases]]
 binding = "DB"
 database_name = "loopcast-db"
-database_id = "<bec06985-08f1-4a9f-93f4-8b8a57e4a8b0>"
+database_id = "bec06985-08f1-4a9f-93f4-8b8a57e4a8b0"
+
+[vars]
+# Public, non-secret settings only. Secrets via `wrangler secret put`:
+#   API_KEY (required), BLUESKY_HANDLE, BLUESKY_APP_PASSWORD (optional)
+APPROVAL_MODE = "review"
+DAILY_POST_CAP = "20"
