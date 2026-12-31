@@ -47,44 +47,112 @@ a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid var
 .btn-accent:hover{background:#9A3412;border-color:#9A3412;color:#fff}
 .btn-ghost-dark{background:rgba(255,255,255,.10);border-color:rgba(255,255,255,.40);color:#fff;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
 .btn-ghost-dark:hover{background:rgba(255,255,255,.18);color:#fff;border-color:rgba(255,255,255,.6)}
-/* hero */
-.hero{color:#fff;background:
- radial-gradient(760px 380px at 10% -10%,rgba(59,130,246,.55),transparent 60%),
- radial-gradient(680px 340px at 90% -20%,rgba(234,88,12,.38),transparent 60%),
- linear-gradient(135deg,#0B1226 0%,#0F172A 52%,#1E3A8A 100%)}
-.hero-inner{max-width:1180px;margin:auto;padding:76px 24px 84px;display:grid;grid-template-columns:1.05fr .95fr;gap:52px;align-items:center}
-.eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:#DBEAFE;border:1px solid rgba(219,234,254,.45);background:rgba(255,255,255,.08);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);padding:5px 12px;border-radius:var(--radius-full)}
-.eyebrow i{width:7px;height:7px;border-radius:50%;background:#4ADE80;display:inline-block}
-h1{font-size:54px;line-height:1.08;letter-spacing:-.03em;margin:22px 0 18px;font-weight:800}
-h1 span{color:#93C5FD}
-h1 em{font-style:normal;color:#FDBA74}
-.lede{font-size:19px;line-height:1.65;color:#CBD5E1;max-width:560px;margin:0}
-.hero-ctas{display:flex;gap:12px;flex-wrap:wrap;margin-top:30px}
-.hero-note{margin-top:16px;font-size:14px;color:#94A3B8}
-/* CSS product mock */
-.mock{background:rgba(255,255,255,.92);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,.6);border-radius:20px;box-shadow:var(--shadow-lg);color:var(--color-foreground);overflow:hidden}
-.mock-bar{display:flex;align-items:center;gap:7px;padding:13px 16px;border-bottom:1px solid var(--color-border);background:#fff}
-.mock-bar i{width:11px;height:11px;border-radius:50%;display:inline-block}
-.mock-bar .r{background:#F87171}.mock-bar .y{background:#FBBF24}.mock-bar .g{background:#34D399}
-.mock-bar span{margin-left:8px;font-size:13px;font-weight:700;color:var(--color-muted-foreground)}
-.mock-body{padding:18px}
-.mock-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
-.mock-stat{border:1px solid var(--color-border);border-radius:14px;padding:12px 14px;background:#fff}
-.mock-stat b{font-family:var(--font-heading);font-size:24px;color:var(--color-navy);display:block;line-height:1.1}
-.mock-stat span{font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--color-muted-foreground)}
-.mock-cal{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:12px}
-.mock-day{background:#FBFCFE;border:1px solid var(--color-border);border-radius:14px;padding:10px;min-height:112px}
-.mock-day>b{font-size:11px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;color:var(--color-navy)}
-.mock-card{background:#fff;border:1px solid var(--color-border);border-left:3px solid var(--color-primary);border-radius:10px;padding:8px;margin-top:8px;box-shadow:var(--shadow-sm)}
-.mock-card p{margin:0 0 6px;font-size:12.5px;font-weight:650;line-height:1.4;color:var(--color-navy)}
+/* hero: centered first screen with mode toggle + animated demo */
+.hero{padding:54px 24px 70px;text-align:center;background:
+ radial-gradient(720px 360px at 15% -10%,rgba(59,130,246,.16),transparent 60%),
+ radial-gradient(640px 320px at 88% -14%,rgba(234,88,12,.14),transparent 60%),
+ var(--color-bg)}
+.mode-toggle{display:flex;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap;font-weight:650;color:var(--color-muted-foreground);font-size:16px}
+.mode-toggle .mode-label{cursor:pointer;transition:color var(--transition);background:none;border:0;font:inherit;padding:4px 2px}
+.mode-toggle .mode-label.active{color:var(--color-navy);font-weight:800}
+.switch{position:relative;width:58px;height:32px;border-radius:var(--radius-full);border:0;cursor:pointer;flex:none;
+ background:linear-gradient(90deg,var(--color-primary),#7C3AED);box-shadow:0 6px 16px rgba(37,99,235,.35);transition:background var(--transition)}
+.switch::after{content:"";position:absolute;top:4px;left:4px;width:24px;height:24px;border-radius:50%;background:#fff;
+ box-shadow:0 2px 6px rgba(15,23,42,.35);transition:transform 260ms ease}
+.switch[aria-checked="true"]::after{transform:translateX(26px)}
+.hero h1{font-size:58px;line-height:1.07;letter-spacing:-.03em;margin:30px auto 16px;font-weight:800;color:var(--color-navy);max-width:860px}
+.hero h1 span{color:var(--color-primary)}
+.hero h1 em{font-style:normal;color:var(--color-accent-strong)}
+.hero .lede{font-size:19px;line-height:1.65;color:var(--color-muted-foreground);max-width:700px;margin:0 auto}
+.hero-ctas{display:flex;gap:12px;flex-wrap:wrap;justify-content:center;margin-top:28px}
+.hero-note{margin-top:14px;font-size:14px;color:var(--color-muted-foreground)}
+.eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--color-primary-hover);border:1px solid #BFDBFE;background:#EFF6FF;padding:5px 12px;border-radius:var(--radius-full);margin-top:26px}
+.eyebrow i{width:7px;height:7px;border-radius:50%;background:#22C55E;display:inline-block}
+/* big gradient demo panel */
+.demo-panel{max-width:1080px;margin:44px auto 0;border-radius:30px;padding:44px 40px 48px;color:#fff;position:relative;overflow:hidden;
+ background:
+ radial-gradient(560px 340px at 85% 110%,rgba(234,88,12,.85),transparent 62%),
+ radial-gradient(620px 380px at 8% -10%,rgba(59,130,246,.9),transparent 60%),
+ linear-gradient(125deg,#1D4ED8 0%,#2563EB 30%,#7C3AED 68%,#C2410C 115%);
+ box-shadow:0 34px 80px rgba(37,99,235,.35)}
+.demo-panel::before{content:"";position:absolute;inset:0;background:radial-gradient(420px 240px at 50% 0%,rgba(255,255,255,.22),transparent 65%);pointer-events:none}
+.demo-caption{position:relative;font-family:var(--font-heading);font-size:23px;font-weight:700;letter-spacing:-.01em;margin:0 0 26px;text-shadow:0 2px 14px rgba(15,23,42,.35)}
+/* chat demo window */
+.demo{position:relative;max-width:760px;margin:auto;text-align:left;background:rgba(11,18,38,.94);border:1px solid rgba(255,255,255,.28);
+ border-radius:18px;box-shadow:0 26px 60px rgba(2,6,23,.5);overflow:hidden}
+.demo-bar{display:flex;align-items:center;gap:7px;padding:12px 16px;border-bottom:1px solid rgba(148,163,184,.25);color:#E2E8F0;font-weight:700;font-size:14px}
+.demo-bar i{width:11px;height:11px;border-radius:50%;display:inline-block}
+.demo-bar .r{background:#F87171}.demo-bar .y{background:#FBBF24}.demo-bar .g{background:#34D399}
+.demo-bar span{margin-left:8px}
+.demo-body{padding:20px 20px 22px;min-height:430px}
+.bubble{max-width:82%;border-radius:16px;padding:12px 16px;font-size:15px;line-height:1.5;opacity:0;transform:translateY(10px);transition:opacity 350ms ease,transform 350ms ease}
+.bubble.show{opacity:1;transform:none}
+.bubble-user{margin-left:auto;background:var(--color-primary);color:#fff;border-bottom-right-radius:5px;min-height:48px}
+.bubble-user .caret{display:inline-block;width:2px;height:1em;background:#fff;vertical-align:-2px;margin-left:2px;animation:blink 800ms steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.bubble-agent{margin-top:14px;background:rgba(255,255,255,.09);border:1px solid rgba(148,163,184,.3);color:#E2E8F0;border-bottom-left-radius:5px}
+.thinking{display:none;gap:5px;padding:4px 0}
+.thinking i{width:7px;height:7px;border-radius:50%;background:#93C5FD;animation:dot 900ms ease-in-out infinite}
+.thinking i:nth-child(2){animation-delay:150ms}.thinking i:nth-child(3){animation-delay:300ms}
+@keyframes dot{0%,100%{transform:translateY(0);opacity:.5}50%{transform:translateY(-4px);opacity:1}}
+.demo-cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:18px}
+.demo-card{background:#fff;border-radius:13px;overflow:hidden;color:var(--color-navy);opacity:0;transform:translateY(18px) scale(.96);
+ transition:opacity 420ms ease,transform 620ms cubic-bezier(.22,1,.36,1);box-shadow:0 10px 24px rgba(2,6,23,.35)}
+.demo-card.show{opacity:1;transform:none}
+.demo-card.to-cal{transform:translateY(64px) scale(.82);opacity:.92}
+.demo-thumb{height:74px;position:relative}
+.thumb-1{background:linear-gradient(135deg,#2563EB,#06B6D4)}
+.thumb-2{background:linear-gradient(135deg,#EA580C,#F59E0B)}
+.thumb-3{background:linear-gradient(135deg,#7C3AED,#EC4899)}
+.thumb-4{background:linear-gradient(135deg,#059669,#84CC16)}
+.demo-thumb .plat{position:absolute;top:8px;left:8px;background:rgba(2,6,23,.55);color:#fff;font-size:10px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;padding:2px 8px;border-radius:var(--radius-full)}
+.demo-card .txt{padding:10px 12px 12px}
+.demo-card p{margin:0 0 8px;font-size:12.5px;font-weight:650;line-height:1.4;min-height:35px}
+.demo-meta{display:flex;align-items:center;justify-content:space-between;gap:6px}
 .chip{display:inline-block;font-size:10.5px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;padding:2px 8px;border-radius:var(--radius-full);background:var(--color-muted);color:var(--color-muted-foreground)}
 .chip-pending{background:#FEF3C7;color:#92400E}
 .chip-scheduled{background:#DBEAFE;color:#1E40AF}
 .chip-published{background:#DCFCE7;color:var(--color-success)}
-.mock-approve{margin-top:12px;border:1px solid #FDE68A;border-left:4px solid var(--color-accent);background:var(--color-accent-soft);border-radius:14px;padding:14px}
-.mock-approve p{margin:4px 0 10px;font-size:14px;font-weight:600;color:var(--color-navy)}
-.mock-approve .row{display:flex;gap:8px}
-.mock-approve .btn{padding:7px 16px;font-size:14px}
+.engagement{font-size:12px;font-weight:800;color:var(--color-accent-strong);opacity:0;transition:opacity 300ms ease;white-space:nowrap}
+.engagement.show{opacity:1}
+.approve-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:18px;background:rgba(255,247,237,.97);
+ border:1px solid #FDE68A;border-left:4px solid var(--color-accent);border-radius:13px;padding:12px 16px;color:var(--color-navy);
+ opacity:0;transform:translateY(12px);transition:opacity 350ms ease,transform 350ms ease}
+.approve-bar.show{opacity:1;transform:none}
+.approve-bar p{margin:0;font-weight:700;font-size:14.5px;flex:1;min-width:180px}
+.approve-btn{display:inline-flex;align-items:center;gap:7px;background:var(--color-primary);color:#fff;font-weight:800;font-size:14px;
+ border:0;border-radius:10px;padding:8px 18px;cursor:pointer;transition:background 300ms ease,transform 200ms ease}
+.approve-btn .check{width:17px;height:17px}
+.approve-btn .check path{stroke-dasharray:24;stroke-dashoffset:24;transition:stroke-dashoffset 450ms ease 80ms}
+.approve-btn.done{background:#16A34A}
+.approve-btn.done .check path{stroke-dashoffset:0}
+.mini-cal{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:16px}
+.mini-day{border:1.5px dashed rgba(255,255,255,.45);border-radius:12px;padding:9px 11px;color:#E0E7FF;font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;min-height:58px;transition:background 350ms ease,border-color 350ms ease}
+.mini-day.filled{background:rgba(255,255,255,.16);border-style:solid;border-color:rgba(255,255,255,.75)}
+.mini-day .slot{display:block;margin-top:7px;height:16px;border-radius:5px;background:rgba(255,255,255,.25);transform:scaleX(0);transform-origin:left;transition:transform 450ms ease}
+.mini-day.filled .slot{transform:scaleX(1)}
+/* classic calendar demo */
+.classic-demo{display:none;position:relative;max-width:760px;margin:auto;text-align:left;background:rgba(255,255,255,.96);
+ border-radius:18px;box-shadow:0 26px 60px rgba(2,6,23,.5);padding:20px;color:var(--color-navy)}
+.hero.classic .classic-demo{display:block}
+.hero.classic .demo{display:none}
+.classic-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;position:relative}
+.classic-day{background:#FBFCFE;border:1px solid var(--color-border);border-radius:13px;padding:11px;min-height:150px}
+.classic-day>b{font-size:11px;font-weight:800;letter-spacing:.05em;text-transform:uppercase}
+.classic-card{background:#fff;border:1px solid var(--color-border);border-left:3px solid var(--color-primary);border-radius:10px;padding:9px;margin-top:9px;box-shadow:var(--shadow-sm);font-size:12.5px;font-weight:650;line-height:1.4}
+.classic-card.hot{border-left-color:var(--color-accent)}
+.drag-card{position:absolute;top:44px;left:12px;width:calc(25% - 21px);z-index:3;cursor:grab;box-shadow:0 16px 34px rgba(15,23,42,.3);
+ animation:dragmove 6s ease-in-out infinite}
+@keyframes dragmove{
+ 0%,12%{transform:translate(0,0) rotate(0deg)}
+ 22%{transform:translate(10px,-8px) rotate(-2deg) scale(1.04)}
+ 45%,58%{transform:translate(calc(200% + 24px),34px) rotate(1.5deg) scale(1.04)}
+ 68%{transform:translate(calc(200% + 24px),34px) rotate(0deg) scale(1)}
+ 88%,100%{transform:translate(0,0) rotate(0deg)}}
+.drop-hint{position:absolute;top:78px;left:calc(50% + 6px);width:calc(25% - 21px);height:74px;border:2px dashed var(--color-accent);
+ border-radius:10px;background:rgba(234,88,12,.08);animation:hintpulse 6s ease-in-out infinite}
+@keyframes hintpulse{0%,18%{opacity:0}30%,62%{opacity:1}78%,100%{opacity:0}}
+.classic-note{margin:16px 2px 0;color:var(--color-muted-foreground);font-size:14.5px;font-weight:600}
 /* platforms strip */
 .platforms{padding:34px 0 6px;text-align:center}
 .platforms p{font-size:12px;font-weight:800;letter-spacing:.09em;text-transform:uppercase;color:var(--color-muted-foreground);margin:0 0 16px}
@@ -154,12 +222,12 @@ footer .brand-name{color:#fff}
 .footer-links a{color:#CBD5E1}
 .footer-links a:hover{color:#fff}
 .footer-note{width:100%;margin:6px 0 0;color:#64748B}
-@media(min-width:1440px){.wrap,.nav-inner,.hero-inner,.footer-inner{max-width:1280px}}
-@media(max-width:1024px){.hero-inner{grid-template-columns:1fr;gap:44px}.features,.steps,.pricing{grid-template-columns:repeat(2,1fr)}.agent-panel{grid-template-columns:1fr}h1{font-size:46px}}
-@media(max-width:768px){.nav-links{display:none}.nav-inner{gap:16px}.nav .btn{margin-left:auto}h1{font-size:38px}h2{font-size:30px}.hero-inner{padding:54px 20px 64px}section.block{padding:56px 0 4px}.mock-cal{grid-template-columns:repeat(2,1fr)}.agent-panel{padding:28px}}
-@media(max-width:560px){.features,.steps,.pricing{grid-template-columns:1fr}.mock-stats{grid-template-columns:repeat(3,1fr)}.hero-ctas .btn{width:100%}}
-@media(max-width:375px){h1{font-size:32px}.wrap{padding:0 16px}.nav-inner{padding:12px 16px}.mock-day{min-height:0}.mock-stats{grid-template-columns:1fr 1fr 1fr;gap:7px}.mock-stat{padding:9px}.mock-stat b{font-size:19px}}
-@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}html{scroll-behavior:auto}.feature:hover{transform:none}.btn:active{transform:none}}
+@media(min-width:1440px){.wrap,.nav-inner,.footer-inner{max-width:1280px}.demo-panel{max-width:1160px}}
+@media(max-width:1024px){.features,.steps,.pricing{grid-template-columns:repeat(2,1fr)}.agent-panel{grid-template-columns:1fr}.hero h1{font-size:46px}}
+@media(max-width:768px){.nav-links{display:none}.nav-inner{gap:16px}.nav .btn{margin-left:auto}.hero h1{font-size:38px}h2{font-size:30px}.hero{padding:40px 16px 54px}section.block{padding:56px 0 4px}.agent-panel{padding:28px}.demo-panel{padding:32px 18px 36px;border-radius:22px}.demo-cards,.mini-cal{grid-template-columns:repeat(2,1fr)}.demo-body{min-height:0;padding:16px}.classic-grid{grid-template-columns:repeat(2,1fr)}.drag-card,.drop-hint{display:none}.bubble{max-width:94%}}
+@media(max-width:560px){.features,.steps,.pricing{grid-template-columns:1fr}.hero-ctas .btn{width:100%}.mode-toggle{font-size:14.5px;gap:10px}.demo-caption{font-size:19px}}
+@media(max-width:375px){.hero h1{font-size:31px}.wrap{padding:0 16px}.nav-inner{padding:12px 16px}.demo-thumb{height:56px}.demo-card p{min-height:0}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}.bubble,.demo-card,.approve-bar,.engagement{opacity:1!important;transform:none!important}.mini-day .slot{transform:scaleX(1)!important}.approve-btn .check path{stroke-dashoffset:0!important}html{scroll-behavior:auto}.feature:hover{transform:none}.btn:active{transform:none}}
 </style></head><body>
 
 <header class="nav"><div class="nav-inner">
@@ -170,38 +238,64 @@ footer .brand-name{color:#fff}
 <a class="btn btn-primary" href="/app">Open console</a>
 </div></header>
 
-<section class="hero"><div class="hero-inner">
-<div>
+<section class="hero" id="hero">
+<div class="mode-toggle" role="group" aria-label="Scheduling mode">
+<button type="button" class="mode-label active" id="modeAgenticLabel">I need agentic scheduling</button>
+<button type="button" class="switch" id="modeToggle" role="switch" aria-checked="false" aria-label="Toggle between agentic and classic scheduling"></button>
+<button type="button" class="mode-label" id="modeClassicLabel">I need classic scheduling</button>
+</div>
 <span class="eyebrow"><i></i> Early access &middot; Bluesky live</span>
-<h1>Your AI Agent posts. <span>You</span> <em>approve.</em></h1>
-<p class="lede">Loopcast is the publishing control layer for personal AI agents. Your agent drafts, generates media and schedules &mdash; you review and approve &mdash; Loopcast publishes on time, retries when platforms hiccup, and reports back with receipts and daily data.</p>
+<h1 id="heroHeadline">Tell Your <span>AI Agent</span> What to <em>Create</em></h1>
+<p class="lede" id="heroLede">Your AI Agent posts. You approve. Loopcast is the publishing control layer for personal AI agents &mdash; your agent drafts, generates media and schedules, you review, and Loopcast publishes on time with receipts and daily data.</p>
 <div class="hero-ctas">
 <a class="btn btn-accent" href="/app">Open console</a>
-<a class="btn btn-ghost-dark" href="#connect">Connect your agent</a>
+<a class="btn" href="#connect">Connect your agent</a>
 </div>
 <p class="hero-note">Works with any MCP-capable agent &mdash; Claude Code, Cursor, OpenClaw and more. No credit card for early access.</p>
+
+<div class="demo-panel" id="demoPanel">
+<p class="demo-caption" id="demoCaption">via your AI Agent</p>
+
+<div class="demo" id="agentDemo" role="img" aria-label="Animated demo: you ask your AI agent to create four fitness posts, it generates them, you approve, they publish and engagement comes back">
+<div class="demo-bar"><i class="r"></i><i class="y"></i><i class="g"></i><span>Your AI Agent</span></div>
+<div class="demo-body">
+<div class="bubble bubble-user" id="demoUserBubble"><span id="demoTyped"></span><span class="caret" aria-hidden="true"></span></div>
+<div class="bubble bubble-agent" id="demoAgentBubble">
+<span class="thinking" id="demoThinking" aria-hidden="true"><i></i><i></i><i></i></span>
+<span id="demoAgentText">On it &mdash; generating 4 posts from this week&rsquo;s fitness topics and scheduling them in Loopcast.</span>
 </div>
-<div class="mock" role="img" aria-label="Loopcast console preview: calendar with scheduled posts and an approval card">
-<div class="mock-bar"><i class="r"></i><i class="y"></i><i class="g"></i><span>Loopcast console</span></div>
-<div class="mock-body">
-<div class="mock-stats">
-<div class="mock-stat"><b>3</b><span>Pending</span></div>
-<div class="mock-stat"><b>12</b><span>Scheduled</span></div>
-<div class="mock-stat"><b>48</b><span>Published</span></div>
+<div class="demo-cards" id="demoCards">
+<article class="demo-card"><div class="demo-thumb thumb-1"><span class="plat">Bluesky</span></div><div class="txt"><p>Burn calories at home: 20-min full-body HIIT, no equipment.</p><div class="demo-meta"><span class="chip chip-pending demo-status">Pending</span><span class="engagement">&#10084; <b class="eng-num" data-target="128">0</b></span></div></div></article>
+<article class="demo-card"><div class="demo-thumb thumb-2"><span class="plat">Bluesky</span></div><div class="txt"><p>5-minute morning stretch to fix desk posture.</p><div class="demo-meta"><span class="chip chip-pending demo-status">Pending</span><span class="engagement">&#10084; <b class="eng-num" data-target="86">0</b></span></div></div></article>
+<article class="demo-card"><div class="demo-thumb thumb-3"><span class="plat">Bluesky</span></div><div class="txt"><p>Top 3 stretches to relieve back pain after sitting all day.</p><div class="demo-meta"><span class="chip chip-pending demo-status">Pending</span><span class="engagement">&#10084; <b class="eng-num" data-target="214">0</b></span></div></div></article>
+<article class="demo-card"><div class="demo-thumb thumb-4"><span class="plat">Bluesky</span></div><div class="txt"><p>Track your progress: small daily wins beat big results.</p><div class="demo-meta"><span class="chip chip-pending demo-status">Pending</span><span class="engagement">&#10084; <b class="eng-num" data-target="97">0</b></span></div></div></article>
 </div>
-<div class="mock-cal">
-<div class="mock-day"><b>Mon</b><div class="mock-card"><p>Launch notes, part 1</p><span class="chip chip-published">Published</span></div></div>
-<div class="mock-day"><b>Tue</b><div class="mock-card"><p>Behind the build</p><span class="chip chip-scheduled">Scheduled</span></div></div>
-<div class="mock-day"><b>Wed</b><div class="mock-card"><p>Weekly roundup</p><span class="chip chip-scheduled">Scheduled</span></div></div>
-<div class="mock-day"><b>Thu</b><div class="mock-card"><p>New feature teaser</p><span class="chip chip-pending">Pending</span></div></div>
+<div class="approve-bar" id="demoApprove">
+<p>4 posts waiting for your approval</p>
+<button type="button" class="approve-btn" id="demoApproveBtn" tabindex="-1" aria-hidden="true"><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5 9.5 18 20 6.5"/></svg><span id="demoApproveLabel">Approve all</span></button>
 </div>
-<div class="mock-approve">
-<span class="chip chip-pending">Waiting for your approval</span>
-<p>&ldquo;Shipping the daily report today &mdash; your agent reads yesterday&rsquo;s numbers before writing tomorrow&rsquo;s posts.&rdquo;</p>
-<div class="row"><span class="btn btn-primary">Approve</span><span class="btn">Edit</span><span class="btn">Reject</span></div>
+<div class="mini-cal" aria-hidden="true">
+<div class="mini-day">Mon<span class="slot"></span></div>
+<div class="mini-day">Tue<span class="slot"></span></div>
+<div class="mini-day">Wed<span class="slot"></span></div>
+<div class="mini-day">Thu<span class="slot"></span></div>
 </div>
 </div></div>
-</div></section>
+
+<div class="classic-demo" id="classicDemo" role="img" aria-label="Animated demo: dragging a scheduled post card from Monday to Wednesday on the Loopcast calendar">
+<div class="classic-grid">
+<div class="classic-day"><b>Mon</b><div class="classic-card">Launch notes, part 1<br><span class="chip chip-published">Published</span></div></div>
+<div class="classic-day"><b>Tue</b><div class="classic-card">Behind the build<br><span class="chip chip-scheduled">Scheduled</span></div></div>
+<div class="classic-day"><b>Wed</b><div class="classic-card">Weekly roundup<br><span class="chip chip-scheduled">Scheduled</span></div></div>
+<div class="classic-day"><b>Thu</b><div class="classic-card">New feature teaser<br><span class="chip chip-pending">Pending</span></div></div>
+<div class="drop-hint" aria-hidden="true"></div>
+<div class="classic-card hot drag-card" aria-hidden="true">Product update post<br><span class="chip chip-scheduled">Drag me</span></div>
+</div>
+<p class="classic-note">Prefer hands-on? Drag any card to a new day, edit copy inline, approve from the queue &mdash; classic scheduling, same control layer.</p>
+</div>
+
+</div>
+</section>
 
 <div class="wrap platforms" id="platforms">
 <p>Publish to your channels</p>
@@ -374,4 +468,99 @@ footer .brand-name{color:#fff}
 </nav>
 <p class="footer-note">Loopcast &mdash; the publishing control layer for personal AI agents. Early access: Bluesky live, more channels coming soon.</p>
 </div></footer>
+<script>
+(function(){
+var hero=document.getElementById('hero'),toggle=document.getElementById('modeToggle');
+var labelA=document.getElementById('modeAgenticLabel'),labelC=document.getElementById('modeClassicLabel');
+var headline=document.getElementById('heroHeadline'),caption=document.getElementById('demoCaption');
+var classic=false;
+function setMode(toClassic){
+  classic=toClassic;
+  hero.classList.toggle('classic',classic);
+  toggle.setAttribute('aria-checked',classic?'true':'false');
+  labelA.classList.toggle('active',!classic);
+  labelC.classList.toggle('active',classic);
+  headline.innerHTML=classic
+    ? 'Drag, Drop, <span>Done</span> &mdash; <em>Classic</em> Scheduling'
+    : 'Tell Your <span>AI Agent</span> What to <em>Create</em>';
+  caption.textContent=classic?'via drag-and-drop calendar':'via your AI Agent';
+}
+toggle.addEventListener('click',function(){setMode(!classic);});
+labelA.addEventListener('click',function(){setMode(false);});
+labelC.addEventListener('click',function(){setMode(true);});
+
+/* animated agent demo, 12s loop, pause on hover, static if reduced motion */
+var MSG='Create 4 social media posts about fitness and schedule them in Loopcast for this week.';
+var typed=document.getElementById('demoTyped'),userBubble=document.getElementById('demoUserBubble');
+var agentBubble=document.getElementById('demoAgentBubble'),thinking=document.getElementById('demoThinking');
+var agentText=document.getElementById('demoAgentText');
+var cards=Array.prototype.slice.call(document.querySelectorAll('.demo-card'));
+var statuses=Array.prototype.slice.call(document.querySelectorAll('.demo-status'));
+var engagements=Array.prototype.slice.call(document.querySelectorAll('.engagement'));
+var engNums=Array.prototype.slice.call(document.querySelectorAll('.eng-num'));
+var approveBar=document.getElementById('demoApprove'),approveBtn=document.getElementById('demoApproveBtn');
+var approveLabel=document.getElementById('demoApproveLabel');
+var miniDays=Array.prototype.slice.call(document.querySelectorAll('.mini-day'));
+var panel=document.getElementById('demoPanel');
+var reduced=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+function finalState(){
+  typed.textContent=MSG;userBubble.classList.add('show');agentBubble.classList.add('show');
+  thinking.style.display='none';agentText.style.display='';
+  cards.forEach(function(c){c.classList.add('show');});
+  statuses.forEach(function(st){st.textContent='Published';st.className='chip chip-published demo-status';});
+  engagements.forEach(function(e){e.classList.add('show');});
+  engNums.forEach(function(n){n.textContent=n.getAttribute('data-target');});
+  approveBar.classList.add('show');approveBtn.classList.add('done');approveLabel.textContent='Approved';
+  miniDays.forEach(function(d){d.classList.add('filled');});
+}
+if(reduced){finalState();return;}
+
+var LOOP=12000,elapsed=0,last=null,paused=false,fired={};
+panel.addEventListener('mouseenter',function(){paused=true;});
+panel.addEventListener('mouseleave',function(){paused=false;});
+function once(key,at,t,fn){if(t>=at&&!fired[key]){fired[key]=1;fn();}}
+function reset(){
+  fired={};typed.textContent='';
+  userBubble.classList.remove('show');agentBubble.classList.remove('show');
+  thinking.style.display='none';agentText.style.display='none';
+  cards.forEach(function(c){c.classList.remove('show','to-cal');});
+  statuses.forEach(function(st){st.textContent='Pending';st.className='chip chip-pending demo-status';});
+  engagements.forEach(function(e){e.classList.remove('show');});
+  engNums.forEach(function(n){n.textContent='0';});
+  approveBar.classList.remove('show');approveBtn.classList.remove('done');approveLabel.textContent='Approve all';
+  miniDays.forEach(function(d){d.classList.remove('filled');});
+}
+reset();
+function frame(now){
+  if(last===null)last=now;
+  var dt=now-last;last=now;
+  if(!paused&&!classic){
+    elapsed+=dt;
+    if(elapsed>=LOOP){elapsed=elapsed%LOOP;reset();}
+    var t=elapsed;
+    once('user',150,t,function(){userBubble.classList.add('show');});
+    var chars=Math.floor(Math.max(0,Math.min(1,(t-350)/1700))*MSG.length);
+    typed.textContent=MSG.slice(0,chars);
+    once('think',2250,t,function(){agentBubble.classList.add('show');thinking.style.display='inline-flex';});
+    once('reply',3050,t,function(){thinking.style.display='none';agentText.style.display='';});
+    cards.forEach(function(c,i){once('card'+i,3500+i*420,t,function(){c.classList.add('show');});});
+    once('approve',5450,t,function(){approveBar.classList.add('show');});
+    once('approved',6350,t,function(){approveBtn.classList.add('done');approveLabel.textContent='Approved';
+      statuses.forEach(function(st){st.textContent='Scheduled';st.className='chip chip-scheduled demo-status';});});
+    once('tocal',7150,t,function(){cards.forEach(function(c){c.classList.add('to-cal');});
+      miniDays.forEach(function(d,i){setTimeout(function(){d.classList.add('filled');},i*160);});});
+    once('published',8450,t,function(){cards.forEach(function(c){c.classList.remove('to-cal');});
+      statuses.forEach(function(st){st.textContent='Published';st.className='chip chip-published demo-status';});
+      engagements.forEach(function(e){e.classList.add('show');});});
+    if(t>8600){
+      var k=Math.min(1,(t-8600)/1500);k=1-Math.pow(1-k,3);
+      engNums.forEach(function(n){n.textContent=Math.round(k*parseInt(n.getAttribute('data-target'),10));});
+    }
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
 </body></html>`;
