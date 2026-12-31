@@ -370,8 +370,22 @@ assert(notif.status === 202, 'mcp notification 202');
 assert((await call('/api/bootstrap', { headers: H })).status === 503, 'legacy 503 without DB');
 assert((await call('/api/nope', { headers: H })).status === 404, 'unknown 404');
 
+// Landing: / is marketing homepage, /app is console
+const landingRes = await worker.fetch(new Request('http://localhost/'), env, {});
+assert(landingRes.status === 200, 'landing 200');
+const landing = await landingRes.text();
+for (const marker of ['Your AI Agent posts.', 'You</span> <em>approve.</em>', 'href="/app"', 'Open console',
+  'id="features"', 'id="how"', 'id="platforms"', 'id="pricing"', 'id="faq"', 'id="connect"',
+  'Bluesky <span class="badge">Live</span>', 'Coming soon', 'Permissions &amp; approval',
+  'Drag-and-drop calendar', 'Publish receipts', 'Daily report feedback loop',
+  'Connect your agent', 'mcpServers', 'YOUR_API_KEY', 'Early-access pricing',
+  '$0', '$9', '$19', 'no checkout', 'prefers-reduced-motion', '#2563EB', '#EA580C']) {
+  assert(landing.includes(marker), 'landing marker missing: ' + marker);
+}
+assert(!landing.includes('id="keyInput"'), 'landing is not the console');
+
 // UI: in-page login (no prompt), calendar shell, stats, tabs, settings, create form
-const html = await (await worker.fetch(new Request('http://localhost/'), env, {})).text();
+const html = await (await worker.fetch(new Request('http://localhost/app'), env, {})).text();
 assert(!html.includes('prompt('), 'ui has no prompt() key flow');
 for (const marker of ['id="keyInput"', 'id="connectBtn"', 'id="disconnectBtn"', "sessionStorage.getItem('loopcast_key')",
   'id="week"', 'No posts this day', 'id="statPending"', 'id="statScheduled"', 'id="statPublished"', 'id="statFailed"',
@@ -392,4 +406,4 @@ for (const marker of ['id="keyInput"', 'id="connectBtn"', 'id="disconnectBtn"', 
 }
 assert(!html.includes("onclick=\"approvePost(\\'"), 'ui approve onclick quoting bug fixed');
 
-console.log('smoke ok: fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, metrics+report, layered media url+kv image publish, edit/delete + approval re-check + published guards, MCP x11, legacy guard, console UI');
+console.log('smoke ok: landing homepage + /app console routing, fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, metrics+report, layered media url+kv image publish, edit/delete + approval re-check + published guards, MCP x11, legacy guard, console UI');
