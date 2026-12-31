@@ -30,7 +30,7 @@ can act on. The human supervises on a drag-to-reschedule calendar.
 4. **Feedback loop** ⏳: structured performance reports back to the agent
    (legacy YouTube loopback exists; hub analytics pending real publish volume).
 5. **Human supervision UI** ✅: calendar at `/`, drag to reschedule,
-   one-click approve/reject, agent log.
+   one-click approve/reject, edit/delete unpublished posts, agent log.
 
 Not building: AI copywriting/image generation, template libraries — the agent
 and model vendors already do that.
@@ -50,8 +50,9 @@ MCP (remote, JSON-RPC) at `https://<worker>/mcp`, header `x-api-key: <API_KEY>`:
 }
 ```
 
-Tools: `create_post`, `list_queue`, `reschedule_post`, `publish_due`,
-`get_logs`, `get_post_status`, `get_receipt`, `get_daily_report`, `collect_metrics`.
+Tools (11): `create_post`, `list_queue`, `reschedule_post`, `update_post`,
+`delete_post`, `publish_due`, `get_logs`, `get_post_status`, `get_receipt`,
+`get_daily_report`, `collect_metrics`. Published posts cannot be edited or deleted.
 
 REST fallback: `POST /api/posts` with `x-api-key` (or `Authorization: Bearer`).
 All `/api/*` and `/mcp` fail closed without a valid key.
