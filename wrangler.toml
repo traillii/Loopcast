@@ -17,3 +17,11 @@ database_id = "bec06985-08f1-4a9f-93f4-8b8a57e4a8b0"
 #   API_KEY (required), BLUESKY_HANDLE, BLUESKY_APP_PASSWORD (optional)
 APPROVAL_MODE = "review"
 DAILY_POST_CAP = "20"
+
+# Media fallback storage (uploaded images only; external URL media needs no
+# storage). Create a KV namespace (dashboard -> Workers & Pages -> KV, or
+# `npx wrangler kv namespace create loopcast-media`), then REPLACE the
+# placeholder id below with the real namespace id before deploying.
+[[kv_namespaces]]
+binding = "MEDIA_KV"
+id = "23f112cdc0d34b89b1a1f73e20d4f5ab"

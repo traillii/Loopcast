@@ -73,6 +73,7 @@ approval, never claim published without a receipt), a human setup guide
 | `BLUESKY_APP_PASSWORD` | secret | no | Bluesky app password, not account password |
 | `APPROVAL_MODE` | var | no | `review` (default) / `auto` / `manual` |
 | `DAILY_POST_CAP` | var | no | default `20` |
+| `MEDIA_KV` | KV binding | no (upload fallback) | Images are layered: external URL media (`POST /api/media/url`, agent/host keeps the file, Loopcast stores only the link) needs no storage. Uploaded bytes (`POST /api/media`) go to this KV namespace under `media/<id>`. Create a namespace (dashboard → Workers & Pages → KV, or `npx wrangler kv namespace create loopcast-media`) and replace `REPLACE_WITH_KV_NAMESPACE_ID` in `wrangler.toml` with its id before deploying uploads. Without it, uploads/serving/deleting stored media return `503 MEDIA_STORAGE_NOT_CONFIGURED`; URL media and everything else keep working. |
 
 ## Deploy
 
