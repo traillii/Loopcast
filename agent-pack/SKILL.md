@@ -64,6 +64,8 @@ If MCP is unavailable, use HTTP with the same key:
 - `GET /api/settings` — current approval mode, daily cap, channel connection status
 - `GET /api/report/daily` — daily report (same as `get_daily_report`)
 - `POST /api/metrics/collect` — refresh engagement snapshots now
+- `POST /api/media/url` — register an external image URL (`{"url","alt"}`), preferred for images
+- `POST /api/media` — upload image bytes (multipart/raw), KV fallback
 
 ## Workflow rules (non-negotiable)
 
@@ -120,3 +122,65 @@ A typical heartbeat/cron cycle for a personal agent:
 | `409` | State conflict (e.g. approving a post that is not pending) | Re-read status with `get_post_status`; the state already changed. |
 | `429` | Daily post cap reached | Back off until tomorrow; tell the human. |
 | `400` | Invalid input (e.g. bad date) | Fix the payload (ISO 8601 UTC) and retry once. |
+
+## Images: external URL first, upload as fallback
+
+Generation is your job (your own image tools/models) and so is hosting:
+Loopcast's default is to store **only the link** to media you host. The
+human previews it for approval, and Loopcast fetches the bytes at publish
+time. Uploading bytes into Loopcast KV storage is the fallback for when
+you have nowhere to host.
+
+1. **Register the image URL (preferred).** Host the generated image at a
+   public **https** URL (jpeg/png/webp/gif, **Bluesky limit 1,000,000
+   bytes per image** — compress first), then:
+
+   ```bash
+   curl -X POST "$LOOPCAST_URL/api/media/url" \
+     -H "x-api-key: $LOOPCAST_API_KEY" -H "content-type: application/json" \
+     -d '{"url":"https://your-host.example/image.png","alt":"Describe the image"}'
+   # -> 201 { "id": "...", "url": "/api/media/<id>", "source": "url",
+   #          "external_url": "https://...", "size": ..., "warnings": [] }
+   ```
+
+   Loopcast probes the URL (content-type must be a supported image;
+   localhost/private/reserved hosts and URLs with embedded credentials are
+   rejected) and stores only metadata — no bytes. **The link must stay
+   alive and unchanged until the post publishes**: Loopcast re-fetches and
+   re-validates it at publish time, and a dead/changed link fails with
+   `MEDIA_FETCH_FAILED` (or `MEDIA_TOO_LARGE_FOR_BLUESKY`) in the receipt
+   instead of silently posting without the image. Signed/expiring URLs are
+   therefore risky for far-future schedules.
+2. **Or upload bytes (KV fallback)** when you cannot host:
+
+   ```bash
+   curl -X POST "$LOOPCAST_URL/api/media" \
+     -H "x-api-key: $LOOPCAST_API_KEY" \
+     -F "file=@/path/to/image.png" \
+     -F "alt=Describe the image for accessibility"
+   # -> 201 { "id": "...", "url": "/api/media/<id>", "source": "kv", ... }
+   ```
+
+   Raw body also works: `curl -X POST "$LOOPCAST_URL/api/media" -H "x-api-key: ..." -H "content-type: image/png" -H "x-filename: chart.png" --data-binary @chart.png`.
+   Max 10MB stored; the response warns with `MEDIA_TOO_LARGE_FOR_BLUESKY`
+   when over the Bluesky limit. `503 MEDIA_STORAGE_NOT_CONFIGURED` means
+   the human has not bound the KV namespace — use URL media instead of
+   retrying uploads.
+   `GET /api/media` lists media (each with `source: "url" | "kv"`);
+   `DELETE /api/media/:id` removes one. `GET /api/media/:id` previews:
+   KV media is served directly, URL media redirects to your host.
+3. **Create the post with `media_ids`** (max 4), via MCP `create_post` or
+   REST `POST /api/posts`: `{ "body": "...", "channels": ["bluesky"], "media_ids": ["<id>"], "scheduled_at": "..." }`.
+   Unknown ids are rejected with `400` — register/upload first, never
+   invent ids.
+4. **Approval preview:** the human sees image thumbnails in the calendar
+   and a large preview in the approval queue. If the post lands in
+   `pending_approval`, tell the human the image is waiting for their tap;
+   do not describe it as published.
+5. **Publish + receipt:** at the due time Loopcast resolves each image
+   (fetch external URL, or read KV), uploads it to Bluesky (`uploadBlob`,
+   alt text from registration/upload or post title) and embeds it.
+   Verify with `get_receipt` as usual. Oversize fails with
+   `MEDIA_TOO_LARGE_FOR_BLUESKY`; a dead link fails with
+   `MEDIA_FETCH_FAILED` — fix the hosting or compress, register a fresh
+   media id, and create a fresh post rather than retrying blindly.
