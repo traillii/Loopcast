@@ -31,9 +31,9 @@ Your base URL below is written as `LOOPCAST_URL`, e.g.
 
 ## 2. Connect via MCP (recommended)
 
-Loopcast exposes a remote MCP endpoint at `LOOPCAST_URL/mcp` with 7 tools:
+Loopcast exposes a remote MCP endpoint at `LOOPCAST_URL/mcp` with 9 tools:
 `create_post`, `list_queue`, `reschedule_post`, `publish_due`, `get_logs`,
-`get_post_status`, `get_receipt`. Auth is one header: `x-api-key`.
+`get_post_status`, `get_receipt`, `get_daily_report`, `collect_metrics`. Auth is one header: `x-api-key`.
 
 ### Claude Code
 

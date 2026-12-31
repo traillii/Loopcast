@@ -43,6 +43,8 @@ by design).
 | `get_logs` | — | Recent agent action logs |
 | `get_post_status` | `id` | One post's status: `pending_approval` / `scheduled` / `published` / `failed` / `rejected` |
 | `get_receipt` | `id` | Full lifecycle audit events for one post |
+| `get_daily_report` | — | Daily report: counts, last-24h published with engagement, top post, upcoming, failures, recommendations |
+| `collect_metrics` | — | Refresh engagement snapshots (likes/reposts/replies/quotes) for published Bluesky posts now |
 
 Channels: only `bluesky` publishes for real today. `threads`, `x`,
 `facebook`, `instagram`, `tiktok` are not connected yet (platform developer
@@ -60,6 +62,8 @@ If MCP is unavailable, use HTTP with the same key:
 - `GET /api/posts/:id/receipt` — lifecycle events
 - `GET /api/logs` — recent logs
 - `GET /api/settings` — current approval mode, daily cap, channel connection status
+- `GET /api/report/daily` — daily report (same as `get_daily_report`)
+- `POST /api/metrics/collect` — refresh engagement snapshots now
 
 ## Workflow rules (non-negotiable)
 
@@ -94,8 +98,12 @@ If MCP is unavailable, use HTTP with the same key:
 
 A typical heartbeat/cron cycle for a personal agent:
 
-1. **Morning:** `list_queue` + `get_logs` — what published overnight, what
-   was rejected, what is pending. Report a one-line summary to the human.
+1. **Morning:** `collect_metrics`, then `get_daily_report` — what published
+   overnight, how it performed (likes/reposts/replies), top post, failures,
+   recommendations. Report the summary to the human and adjust today's
+   topics and timing from the data (more like the top post, bias toward the
+   best posting hour when the report names one). Do not invent performance
+   claims the metrics do not show.
 2. **Create:** draft today's posts, `create_post` each with a sensible
    `scheduled_at` spread across the day. Note which ones landed in
    `pending_approval` and tell the human they need a tap.
