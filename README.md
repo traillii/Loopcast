@@ -56,6 +56,14 @@ Tools: `create_post`, `list_queue`, `reschedule_post`, `publish_due`,
 REST fallback: `POST /api/posts` with `x-api-key` (or `Authorization: Bearer`).
 All `/api/*` and `/mcp` fail closed without a valid key.
 
+### Agent pack
+
+[`agent-pack/`](agent-pack/) is the ready-to-hand-out integration kit:
+`SKILL.md` (workflow rules an agent loads: check queue first, respect
+approval, never claim published without a receipt), a human setup guide
+(Claude Code / Cursor / generic MCP + curl), and copy-paste examples in
+`agent-pack/examples/`. Placeholders only — no real keys.
+
 ## Configuration
 
 | Name | Kind | Required | Notes |
