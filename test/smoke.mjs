@@ -82,13 +82,47 @@ assert((await call('/api/posts', { method: 'POST', headers: H, body: JSON.string
 const s2 = await call('/api/settings', { method: 'PUT', headers: H, body: JSON.stringify({ approval_mode: 'review', daily_post_cap: 100 }) });
 assert(s2.body.approval_mode === 'review' && s2.body.daily_post_cap === 100, 'settings restored');
 
-// MCP tools/list (7), get_post_status, get_receipt, notification 202
+
+// metrics feedback loop + daily report (mocked Bluesky fetch, in-memory)
+assert((await call('/api/report/daily')).status === 401, 'report unauthorized without key');
+assert((await call('/api/metrics/collect', { method: 'POST' })).status === 401, 'collect unauthorized without key');
+const realFetch = globalThis.fetch;
+const bskyEnv = { API_KEY: 'test-key', BLUESKY_HANDLE: 'ma.bsky.social', BLUESKY_APP_PASSWORD: 'app-pw' };
+globalThis.fetch = async (url) => {
+  const u = String(url);
+  if (u.includes('createSession')) return Response.json({ accessJwt: 'jwt', did: 'did:plc:test' });
+  if (u.includes('createRecord')) return Response.json({ uri: 'at://did:plc:test/app.bsky.feed.post/abc123' });
+  if (u.includes('public.api.bsky.app')) return Response.json({ posts: [{ uri: 'at://did:plc:test/app.bsky.feed.post/abc123', likeCount: 7, repostCount: 2, replyCount: 3, quoteCount: 1 }] });
+  throw new Error('unexpected fetch ' + u);
+};
+const pub = await call('/api/posts', { method: 'POST', headers: H, body: JSON.stringify({ title: 'metrics post', body: 'hello metrics', channels: ['bluesky'], scheduled_at: new Date(Date.now() - 60e3).toISOString(), source: 'ui' }) }, bskyEnv);
+assert(pub.body.status === 'scheduled', 'ui post scheduled for metrics test');
+const dueOut = await call('/api/publish-due', { method: 'POST', headers: H }, bskyEnv);
+assert(dueOut.body.some(x => x.id === pub.body.id && x.status === 'published' && x.external_id.endsWith('/abc123')), 'published with at-uri');
+const collected = await call('/api/metrics/collect', { method: 'POST', headers: H }, bskyEnv);
+assert(collected.status === 200 && collected.body.updated === 1 && collected.body.results[0].likes === 7
+  && collected.body.results[0].engagement === 13, 'collect metrics snapshot: ' + JSON.stringify(collected.body));
+const report = await call('/api/report/daily', { headers: H }, bskyEnv);
+assert(report.status === 200 && report.body.date && report.body.counts.published >= 1, 'report counts');
+const rp = report.body.published_last_24h.find(x => x.id === pub.body.id);
+assert(rp && rp.metrics.likes === 7 && rp.metrics.engagement === 13
+  && rp.external_url === 'https://bsky.app/profile/ma.bsky.social/post/abc123', 'report published+metrics+url');
+assert(report.body.totals.likes >= 7 && report.body.top_post && report.body.top_post.id === pub.body.id, 'report totals + top post');
+assert(Array.isArray(report.body.upcoming_next_24h) && Array.isArray(report.body.failures)
+  && Array.isArray(report.body.recommendations) && report.body.recommendations.length > 0
+  && typeof report.body.summary === 'string' && report.body.summary.includes('published'), 'report shape');
+globalThis.fetch = realFetch;
+
+// MCP tools/list (9), get_post_status, get_receipt, get_daily_report, notification 202
 const tools = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
-assert(tools.body.result.tools.length === 7, 'mcp 7 tools');
+assert(tools.body.result.tools.length === 9, 'mcp 9 tools');
+assert(tools.body.result.tools.some(t => t.name === 'get_daily_report') && tools.body.result.tools.some(t => t.name === 'collect_metrics'), 'mcp report tools listed');
 const st = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_post_status', arguments: { id } } }) });
 assert(st.body.result.content[0].text.includes('"scheduled"'), 'mcp get_post_status');
 const rc = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_receipt', arguments: { id } } }) });
 assert(rc.body.result.content[0].text.includes('approved'), 'mcp get_receipt');
+const dr = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'get_daily_report', arguments: {} } }) }, { API_KEY: 'test-key', BLUESKY_HANDLE: 'ma.bsky.social' });
+assert(dr.body.result.content[0].text.includes('published_last_24h') && dr.body.result.content[0].text.includes('recommendations'), 'mcp get_daily_report');
 const notif = await worker.fetch(new Request('http://localhost/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) }), env, {});
 assert(notif.status === 202, 'mcp notification 202');
 
@@ -101,7 +135,8 @@ const html = await (await worker.fetch(new Request('http://localhost/'), env, {}
 assert(!html.includes('prompt('), 'ui has no prompt() key flow');
 for (const marker of ['id="keyInput"', 'id="connectBtn"', 'id="disconnectBtn"', "sessionStorage.getItem('loopcast_key')",
   'id="week"', 'No posts this day', 'id="statPending"', 'id="statScheduled"', 'id="statPublished"', 'id="statFailed"',
-  'data-tab="calendar"', 'data-tab="approval"', 'data-tab="create"', 'data-tab="logs"', 'data-tab="settings"', 'data-tab="connect"',
+  'data-tab="calendar"', 'data-tab="approval"', 'data-tab="create"', 'data-tab="report"', 'data-tab="logs"', 'data-tab="settings"', 'data-tab="connect"',
+  'Daily report', 'id="collectBtn"', 'Collect metrics now', 'id="reportBody"', 'id="reportSummary"', 'loadReport', 'collectMetricsNow',
   'Approval queue', 'id="approvalList"', 'Create post', 'id="postTitle"', 'id="postBody"', 'value="bluesky"', 'value="threads"', 'value="x"',
   'id="postWhen"', 'Settings', 'id="approvalMode"', 'id="dailyCap"', 'id="saveSettingsBtn"', 'id="platformList"',
   'Connect your agent', 'id="mcpEndpoint"', 'data-copy', 'esc(p.title)', 'approvePost', 'rejectPost', 'addEventListener']) {
@@ -109,4 +144,4 @@ for (const marker of ['id="keyInput"', 'id="connectBtn"', 'id="disconnectBtn"', 
 }
 assert(!html.includes("onclick=\"approvePost(\\'"), 'ui approve onclick quoting bug fixed');
 
-console.log('smoke ok: fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, MCP x7, legacy guard, console UI');
+console.log('smoke ok: fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, metrics+report, MCP x9, legacy guard, console UI');
