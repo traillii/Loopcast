@@ -6,6 +6,7 @@
 // @ts-nocheck -- pragmatic typing; wrangler/esbuild bundles, tsc not in deploy path.
 import { runScheduleCron, runYoutubeLoopbackCron } from './cron';
 import { HTML } from './ui';
+import { LANDING_HTML } from './landing';
 
 export interface Env {
   DB?: D1Database;
@@ -950,7 +951,8 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (req.method === 'OPTIONS') return json({});
-    if (url.pathname === '/') return new Response(HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+    if (url.pathname === '/') return new Response(LANDING_HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+    if (url.pathname === '/app') return new Response(HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
     if (url.pathname === '/health') return json({ ok: true, storage: env.DB ? 'd1' : 'memory-demo', media_storage: env.MEDIA_KV ? 'kv+url' : 'url-only', time: now() });
     const mediaFile = url.pathname.match(/^\/api\/media\/([^/]+)$/);
     if (mediaFile && req.method === 'GET') {

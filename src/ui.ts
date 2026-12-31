@@ -126,7 +126,7 @@ code{background:var(--color-muted);color:var(--color-navy);padding:2px 7px;borde
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}html{scroll-behavior:auto}.card:hover{transform:none}}
 </style></head><body>
 <header class="topbar"><div class="topbar-inner">
-<div class="brand"><span class="brand-mark">&#8635;</span><span class="brand-name">Loopcast</span><span class="brand-dot"></span><span class="brand-tag">Agent publishing hub</span></div>
+<div class="brand"><span class="brand-mark">&#8635;</span><span class="brand-name">Loopcast</span><span class="brand-dot"></span><span class="brand-tag">Agent publishing hub</span><a href="/" style="margin-left:auto;color:#DBEAFE;font-weight:700;font-size:14px">Home</a></div>
 <h1>Your personal AI agent <span>publishing hub.</span></h1>
 <p class="sub">Your agent sends content in via MCP or API. Loopcast checks permissions, waits for your approval, schedules, publishes, retries and reports back with receipts. You supervise here.</p>
 </div></header>
