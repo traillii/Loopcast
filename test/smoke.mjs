@@ -374,7 +374,12 @@ assert((await call('/api/nope', { headers: H })).status === 404, 'unknown 404');
 const landingRes = await worker.fetch(new Request('http://localhost/'), env, {});
 assert(landingRes.status === 200, 'landing 200');
 const landing = await landingRes.text();
-for (const marker of ['Your AI Agent posts.', 'You</span> <em>approve.</em>', 'href="/app"', 'Open console',
+for (const marker of ['Your AI Agent posts. You approve.', 'Tell Your <span>AI Agent</span> What to <em>Create</em>',
+  'id="modeToggle"', 'I need agentic scheduling', 'I need classic scheduling', 'role="switch"',
+  'id="demoPanel"', 'id="demoCaption"', 'via your AI Agent', 'via drag-and-drop calendar',
+  'id="agentDemo"', 'id="demoTyped"', 'demo-card', 'id="demoApproveBtn"', 'Approve all',
+  'id="classicDemo"', 'drag-card', 'setMode', 'requestAnimationFrame', 'prefers-reduced-motion',
+  'href="/app"', 'Open console',
   'id="features"', 'id="how"', 'id="platforms"', 'id="pricing"', 'id="faq"', 'id="connect"',
   'Bluesky <span class="badge">Live</span>', 'Coming soon', 'Permissions &amp; approval',
   'Drag-and-drop calendar', 'Publish receipts', 'Daily report feedback loop',
