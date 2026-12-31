@@ -61,7 +61,6 @@ export async function runScheduleCron(env: CronEnv, nowSec: number) {
           await markFallback(env, item.id, item.user_id, "YT_DAILY_QUOTA_EXCEEDED");
           continue;
         }
-        // TODO: 換成真實 YouTube resumable upload 呼叫；未接妥前若缺憑證可改走兜底
         const account = await env.DB.prepare(
           "SELECT id, status FROM platform_accounts WHERE user_id = ? AND platform = 'youtube' AND status = 'connected' LIMIT 1"
         ).bind(item.user_id).first<any>();
@@ -72,19 +71,9 @@ export async function runScheduleCron(env: CronEnv, nowSec: number) {
           continue;
         }
 
-        ytUsed += uploadCost;
-        const fakeVideoId = `yt_${item.id.slice(-8)}`;
-        await env.DB.batch([
-          env.DB.prepare(
-            `UPDATE schedules
-             SET status = 'published', platform_post_id = ?, published_at = ?, error_message = NULL
-             WHERE id = ?`
-          ).bind(fakeVideoId, nowSec, item.id),
-          env.DB.prepare(
-            "UPDATE content_objects SET stage = MAX(stage, 5), status = 'published', updated_at = ? WHERE id = ?"
-          ).bind(nowSec, item.content_id),
-        ]);
-        publishedCount++;
+        // No real YouTube upload yet: never fake a publish. Honest fallback.
+        fallbackCount++;
+        await markFallback(env, item.id, item.user_id, "YOUTUBE_UPLOAD_NOT_IMPLEMENTED");
       } else {
         // TikTok / IG 等審核較嚴渠道：MVP 階段若未接通自動走匯出兜底，不卡死
         fallbackCount++;
