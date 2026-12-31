@@ -155,3 +155,35 @@ CREATE TABLE IF NOT EXISTS media (
   source TEXT NOT NULL DEFAULT 'kv',
   external_url TEXT
 );
+
+-- Multi-user accounts + API keys + sessions + channel connections.
+-- See migrations/0005_users.sql. Worker applies lazily too; ALTERs below
+-- are not idempotent (duplicate-column = already applied).
+ALTER TABLE users ADD COLUMN password_hash TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email) WHERE email IS NOT NULL;
+INSERT OR IGNORE INTO users (id, email, display_name, plan_tier, monthly_quota)
+VALUES ('owner', NULL, 'Owner', 'free', 10);
+CREATE TABLE IF NOT EXISTS api_keys (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,
+  prefix TEXT NOT NULL, name TEXT, created_at TEXT NOT NULL,
+  last_used_at TEXT, revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id, created_at);
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT
+);
+CREATE TABLE IF NOT EXISTS channel_connections (
+  user_id TEXT NOT NULL, platform TEXT NOT NULL, handle TEXT NOT NULL,
+  secret_encrypted TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT,
+  PRIMARY KEY (user_id, platform)
+);
+ALTER TABLE posts ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner';
+ALTER TABLE media ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner';
+ALTER TABLE agent_logs ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner';
+UPDATE posts SET user_id='owner' WHERE user_id IS NULL OR user_id='';
+UPDATE media SET user_id='owner' WHERE user_id IS NULL OR user_id='';
+UPDATE agent_logs SET user_id='owner' WHERE user_id IS NULL OR user_id='';
+CREATE INDEX IF NOT EXISTS idx_posts_user_due ON posts(user_id, status, scheduled_at);
+CREATE INDEX IF NOT EXISTS idx_media_user ON media(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_agent_logs_user ON agent_logs(user_id, created_at);

@@ -12,13 +12,12 @@ your Loopcast URL: drag to reschedule, approve/reject with one tap.
 
 ## 1. Get your API key
 
-Your Loopcast instance has one API key (the `API_KEY` secret set at deploy
-time). It is the same key you type into the console login box. If you
-deployed Loopcast yourself and lost it, set a new one:
-
-```bash
-npx wrangler secret put API_KEY
-```
+Register in the Loopcast console (`/app`) with email and password. Your
+first API key (`lc_live_…`) is shown once — copy it into your agent config.
+You can create more keys, or revoke any key, under **Connect agent** in the
+console (key management requires a logged-in session, so an agent key cannot
+mint new keys). Self-hosters: the legacy `API_KEY` secret still works as the
+owner key.
 
 Treat the key like a password: anyone with it can submit posts to your
 accounts. Give it to your agent through its config/secret store, never paste
