@@ -352,6 +352,51 @@ assert(regA.status === 201 && regA.body.token.startsWith('sess_') && regA.body.a
 assert((await call('/api/auth/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'alice@example.com', password: 'alice-password' }) }, authEnv)).status === 409, 'duplicate email 409');
 const regB = await call('/api/auth/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'bob@example.com', password: 'bob-password-1' }) }, authEnv);
 assert(regB.status === 201 && regB.body.api_key !== regA.body.api_key, 'register bob distinct key');
+// regression: production legacy D1 users schema (display_name/period_reset_at
+// NOT NULL, integer created_at) must accept registration, and only a UNIQUE
+// email conflict maps to 409 (other constraint errors -> generic 500).
+{
+  const { DatabaseSync } = await import('node:sqlite');
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(`CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL,
+    display_name TEXT NOT NULL, plan_tier TEXT NOT NULL DEFAULT 'solo',
+    monthly_quota INTEGER NOT NULL DEFAULT 30, used_quota INTEGER NOT NULL DEFAULT 0,
+    topup_remaining INTEGER NOT NULL DEFAULT 0, period_reset_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()), password_hash TEXT)`);
+  const legacyDB = { prepare(sql) {
+    const stmt = sqlite.prepare(sql);
+    const wrap = (params) => ({
+      bind: (...args) => wrap(args),
+      run: async () => stmt.run(...params),
+      first: async () => stmt.get(...params) || null,
+      all: async () => ({ results: stmt.all(...params) }),
+    });
+    return wrap([]);
+  } };
+  const legacyEnv = { API_KEY: 'test-key', ENCRYPTION_KEY: 'test-encryption-secret', DB: legacyDB };
+  const beforeSec = Math.floor(Date.now() / 1000);
+  const regLegacy = await call('/api/auth/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'Carol@Example.com', password: 'carol-password' }) }, legacyEnv);
+  assert(regLegacy.status === 201 && regLegacy.body.api_key.startsWith('lc_live_')
+    && /^\d{4}-\d{2}-\d{2}T/.test(regLegacy.body.user.created_at),
+    'register against legacy users schema: ' + regLegacy.status + ' ' + JSON.stringify(regLegacy.body));
+  const row = sqlite.prepare('SELECT * FROM users WHERE email=?').get('carol@example.com');
+  assert(row && row.display_name === 'carol' && row.plan_tier === 'free' && row.monthly_quota === 10
+    && Number.isInteger(row.period_reset_at) && row.period_reset_at >= beforeSec
+    && Number.isInteger(row.created_at) && row.created_at >= beforeSec,
+    'legacy row values: ' + JSON.stringify(row));
+  assert((await call('/api/auth/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'carol@example.com', password: 'carol-password' }) }, legacyEnv)).status === 409,
+    'legacy duplicate email 409');
+  // simulate D1 error messages at insert time (past the existence pre-check)
+  sqlite.exec(`CREATE TRIGGER fail_unique BEFORE INSERT ON users WHEN NEW.email='dupe@example.com'
+    BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: users.email'); END;
+    CREATE TRIGGER fail_notnull BEFORE INSERT ON users WHEN NEW.email='boom@example.com'
+    BEGIN SELECT RAISE(ABORT, 'NOT NULL constraint failed: users.display_name'); END;`);
+  const regDupe = await call('/api/auth/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'dupe@example.com', password: 'dupe-password' }) }, legacyEnv);
+  assert(regDupe.status === 409 && regDupe.body.error === 'email already registered', 'unique email insert conflict -> 409');
+  const regBoom = await call('/api/auth/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'boom@example.com', password: 'boom-password' }) }, legacyEnv);
+  assert(regBoom.status === 500 && regBoom.body.error === 'registration failed'
+    && !JSON.stringify(regBoom.body).includes('NOT NULL'), 'other constraint error -> generic 500, no detail leak');
+}
 const HA = { 'content-type': 'application/json', 'x-api-key': regA.body.api_key };
 const HB = { 'content-type': 'application/json', 'x-api-key': regB.body.api_key };
 const SA = { 'content-type': 'application/json', authorization: 'Bearer ' + regA.body.token };
