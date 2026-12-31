@@ -139,3 +139,19 @@ CREATE TABLE IF NOT EXISTS post_metrics (
   fetched_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_post_metrics_post ON post_metrics(post_id, fetched_at);
+
+-- Image metadata for layered media storage: source='url' rows store only an
+-- external_url (agent/host keeps the file); source='kv' rows have bytes in
+-- the MEDIA_KV Workers KV namespace under media/<id>. Worker also creates
+-- this lazily and adds posts.media_ids lazily on pre-existing DBs.
+-- See migrations/0004_media.sql.
+CREATE TABLE IF NOT EXISTS media (
+  id TEXT PRIMARY KEY,
+  filename TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  alt TEXT,
+  created_at TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'kv',
+  external_url TEXT
+);
