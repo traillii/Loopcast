@@ -1,0 +1,353 @@
+// Loopcast console UI: login, stats, calendar, approval queue, create form,
+// agent log, settings, connect-agent. Single page, no build step.
+// @ts-nocheck
+export const HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Loopcast — Personal AI Agent Publishing Hub</title>
+<style>
+body{font-family:Inter,system-ui,sans-serif;margin:0;background:#f6f7f4;color:#17211b}
+header{padding:26px 24px 6px;max-width:1180px;margin:auto}
+h1{font-size:38px;letter-spacing:-.04em;margin:6px 0}h1 span{color:#087f5b}
+.sub{color:#5b6a60;line-height:1.6;max-width:780px}
+main{max-width:1180px;margin:auto;padding:14px 24px 48px}
+.bar{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0;align-items:center}
+button,input,textarea,select{font:inherit;border:1px solid #cfd8d1;border-radius:12px;padding:10px 12px;background:#fff}
+button{cursor:pointer;font-weight:700}button:hover{border-color:#087f5b}
+.primary{background:#087f5b;color:#fff;border-color:#087f5b}
+.danger{color:#c92a2a;border-color:#ffc9c9}
+.panel{background:#fff;border:1px solid #e2e7e1;border-radius:18px;padding:18px;margin-top:16px}
+.panel h2{margin:0 0 10px}
+#loginPanel{border-color:#96f2d7;background:#e6fcf5}
+#loginError{color:#c92a2a;font-weight:700;min-height:20px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:14px}
+.stat{background:#fff;border:1px solid #e2e7e1;border-radius:16px;padding:14px}
+.stat b{font-size:28px;display:block}.stat span{color:#5b6a60;font-size:13px;font-weight:700;text-transform:uppercase}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}
+.tabs button.active{background:#087f5b;color:#fff;border-color:#087f5b}
+.grid{display:grid;grid-template-columns:repeat(7,1fr);gap:10px}
+.day{background:#fff;border:1px solid #e2e7e1;border-radius:16px;min-height:180px;padding:10px}
+.day.over{outline:3px solid #69db7c}.day b{font-size:13px;color:#5b6a60}
+.empty{color:#9aa79e;font-size:13px;margin-top:10px}
+.card{background:#e6fcf5;border:1px solid #96f2d7;border-radius:12px;padding:9px;margin-top:8px;cursor:grab}
+.card:active{cursor:grabbing}.card small{display:block;color:#087f5b;font-weight:800}
+.card p{margin:5px 0;font-size:14px;line-height:1.45}
+.status{font-size:11px;font-weight:900;text-transform:uppercase}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.queue-item{border:1px solid #e2e7e1;border-radius:14px;padding:14px;margin-top:10px}
+.queue-item p{margin:6px 0;line-height:1.5}
+label{font-weight:700;font-size:14px;display:block;margin:12px 0 6px}
+input[type=text],input[type=password],input[type=number],input[type=datetime-local],textarea,select{width:100%;box-sizing:border-box}
+textarea{min-height:90px}
+.checks{display:flex;gap:16px;flex-wrap:wrap}.checks label{display:flex;gap:6px;align-items:center;margin:0;font-weight:600}
+code{background:#eef2ef;padding:2px 6px;border-radius:6px;word-break:break-all}
+.log{font-size:13px;color:#46524b;line-height:1.8}
+.platform{display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid #edf1ee;padding:10px 0}
+.badge{font-size:12px;font-weight:900;padding:3px 9px;border-radius:99px;background:#e6fcf5;color:#087f5b}
+.badge.off{background:#f1f3f1;color:#5b6a60}
+#msg{color:#087f5b;font-weight:700}
+@media(max-width:900px){.grid{grid-template-columns:repeat(2,1fr)}.stats{grid-template-columns:repeat(2,1fr)}h1{font-size:30px}}
+</style></head><body>
+<header>
+<div style="font-weight:900">LOOP<span style="color:#087f5b">CAST</span></div>
+<h1>Your personal AI agent <span>publishing hub.</span></h1>
+<p class="sub">Your agent sends content in via MCP or API. Loopcast checks permissions, waits for your approval, schedules, publishes, retries and reports back with receipts. You supervise here.</p>
+</header>
+<main>
+
+<section class="panel" id="loginPanel">
+<h2 id="loginTitle">Connect to your hub</h2>
+<p class="sub" id="loginHint">Enter your Loopcast API key. It is kept only in this browser session (sessionStorage) and sent as the <code>x-api-key</code> header.</p>
+<div class="row">
+<input type="password" id="keyInput" placeholder="Loopcast API key" autocomplete="off" style="flex:1;min-width:220px">
+<button class="primary" id="connectBtn">Connect</button>
+<button id="disconnectBtn" style="display:none">Disconnect</button>
+</div>
+<div id="loginError"></div>
+</section>
+
+<div class="stats">
+<div class="stat"><b id="statPending">–</b><span>Pending approval</span></div>
+<div class="stat"><b id="statScheduled">–</b><span>Scheduled</span></div>
+<div class="stat"><b id="statPublished">–</b><span>Published</span></div>
+<div class="stat"><b id="statFailed">–</b><span>Failed</span></div>
+</div>
+
+<nav class="tabs" id="tabs">
+<button data-tab="calendar" class="active">Calendar</button>
+<button data-tab="approval">Approval queue</button>
+<button data-tab="create">Create post</button>
+<button data-tab="logs">Agent log</button>
+<button data-tab="settings">Settings</button>
+<button data-tab="connect">Connect agent</button>
+</nav>
+<div class="bar"><span id="msg"></span></div>
+
+<section id="tab-calendar">
+<div class="bar">
+<button class="primary" id="demoBtn">＋ Agent: create demo post</button>
+<button id="publishBtn">Publish due now</button>
+<button id="refreshBtn">Refresh</button>
+<span class="sub">Drag any card to a new day to reschedule.</span>
+</div>
+<div class="grid" id="week"></div>
+</section>
+
+<section id="tab-approval" style="display:none">
+<div class="panel"><h2>Approval queue</h2>
+<p class="sub">Posts from your agent wait here when approval mode is review or manual. Links and price claims always need approval. Reject reasons are sent back to your agent in the receipt log.</p>
+<div id="approvalList"><p class="empty">Connect with your API key to load the queue.</p></div>
+</div>
+</section>
+
+<section id="tab-create" style="display:none">
+<div class="panel"><h2>Create post</h2>
+<label for="postTitle">Title</label>
+<input type="text" id="postTitle" placeholder="Post title">
+<label for="postBody">Body</label>
+<textarea id="postBody" placeholder="What should your agent publish?"></textarea>
+<label>Channels</label>
+<div class="checks">
+<label><input type="checkbox" name="channel" value="bluesky" checked> Bluesky</label>
+<label><input type="checkbox" name="channel" value="threads"> Threads</label>
+<label><input type="checkbox" name="channel" value="x"> X</label>
+</div>
+<label for="postWhen">Scheduled at (your local time)</label>
+<input type="datetime-local" id="postWhen">
+<div class="bar"><button class="primary" id="createBtn">Create post</button></div>
+<p class="sub">Created from this console (source: ui). In review mode it schedules directly; in manual mode it waits in the approval queue.</p>
+</div>
+</section>
+
+<section id="tab-logs" style="display:none">
+<div class="panel"><h2>Agent log</h2><div class="log" id="logs">Connect with your API key to load logs.</div></div>
+</section>
+
+<section id="tab-settings" style="display:none">
+<div class="panel"><h2>Settings</h2>
+<label for="approvalMode">Approval mode</label>
+<select id="approvalMode">
+<option value="auto">Auto — agent posts publish without approval (links/price claims still reviewed)</option>
+<option value="review">Review — agent posts wait for approval, your own posts schedule directly</option>
+<option value="manual">Manual — every post waits for approval</option>
+</select>
+<label for="dailyCap">Daily post cap</label>
+<input type="number" id="dailyCap" min="1" max="1000" step="1">
+<div class="bar"><button class="primary" id="saveSettingsBtn">Save settings</button><span id="settingsMsg"></span></div>
+<p class="sub">Saved in your hub database and applied immediately to new posts from your agent, the API and this console.</p>
+</div>
+<div class="panel"><h2>Platform connections</h2><div id="platformList"><p class="empty">Connect with your API key to see platform status.</p></div></div>
+</section>
+
+<section id="tab-connect" style="display:none">
+<div class="panel"><h2>Connect your agent</h2>
+<p>MCP endpoint: <code id="mcpEndpoint"></code> <button data-copy="mcpEndpoint">Copy</button></p>
+<p>REST create post: <code id="restEndpoint"></code> <button data-copy="restEndpoint">Copy</button></p>
+<p>Auth header: <code>x-api-key: YOUR_API_KEY</code></p>
+<p class="sub">MCP tools: create_post, list_queue, reschedule_post, publish_due, get_logs, get_post_status, get_receipt. Your agent submits content, you approve it here, Loopcast publishes at the scheduled time and your agent reads the receipt back.</p>
+</div>
+</section>
+
+</main>
+<script>
+var posts=[];
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function $(id){return document.getElementById(id)}
+function key(){return sessionStorage.getItem('loopcast_key')||''}
+function setMsg(t){$('msg').textContent=t||''}
+async function api(path,opts){
+ opts=opts||{};opts.headers=Object.assign({},opts.headers||{},{'x-api-key':key()});
+ var r=await fetch(path,opts);
+ if(r.status===401){sessionStorage.removeItem('loopcast_key');showLogin('API key rejected (401). Check the key and connect again.');throw new Error('unauthorized')}
+ if(!r.ok){var b=await r.json().catch(function(){return{}});throw new Error(b.error||('request failed '+r.status))}
+ return r;
+}
+function showLogin(err){
+ $('loginTitle').textContent='Connect to your hub';
+ $('keyInput').style.display='';$('connectBtn').style.display='';$('disconnectBtn').style.display='none';
+ $('loginError').textContent=err||'';
+}
+function showConnected(){
+ $('loginTitle').textContent='Connected';
+ $('loginHint').textContent='Your API key is stored for this browser session only.';
+ $('keyInput').style.display='none';$('connectBtn').style.display='none';$('disconnectBtn').style.display='';
+ $('loginError').textContent='';
+}
+async function connect(){
+ var k=$('keyInput').value.trim();
+ if(!k){$('loginError').textContent='Enter your API key first.';return}
+ sessionStorage.setItem('loopcast_key',k);
+ try{await loadAll();showConnected();setMsg('Connected.')}
+ catch(e){if(e.message!=='unauthorized')$('loginError').textContent=String(e.message||e)}
+}
+function disconnect(){
+ sessionStorage.removeItem('loopcast_key');posts=[];
+ renderCalendar();renderApproval();renderStats();
+ $('logs').textContent='Connect with your API key to load logs.';
+ showLogin('');setMsg('Disconnected.');
+}
+async function loadAll(){
+ posts=await (await api('/api/posts')).json();
+ renderCalendar();renderApproval();renderStats();
+ var logs=await (await api('/api/logs')).json();
+ $('logs').innerHTML=logs.length?logs.map(function(l){return esc(new Date(l.created_at).toLocaleString())+' — <b>'+esc(l.action)+'</b> '+esc(l.detail)}).join('<br>'):'No actions yet.';
+ await loadSettings();
+}
+function renderStats(){
+ var n=function(s){return posts.filter(function(p){return p.status===s}).length};
+ $('statPending').textContent=n('pending_approval');
+ $('statScheduled').textContent=n('scheduled');
+ $('statPublished').textContent=n('published');
+ $('statFailed').textContent=n('failed');
+}
+function dayKey(d){return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')}
+function cardEl(p){
+ var c=document.createElement('div');c.className='card';c.draggable=true;
+ c.addEventListener('dragstart',function(e){e.dataTransfer.setData('text/plain',p.id)});
+ var head=document.createElement('small');
+ head.textContent=new Date(p.scheduled_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+' · '+(p.channels||[]).join(', ');
+ var title=document.createElement('p');title.textContent=p.title;
+ var st=document.createElement('span');st.className='status';st.textContent=p.status+' · '+p.source;
+ c.appendChild(head);c.appendChild(title);c.appendChild(st);
+ if(p.reject_reason){var rr=document.createElement('div');rr.style.cssText='font-size:12px;color:#c92a2a';rr.textContent=p.reject_reason;c.appendChild(rr)}
+ if(p.status==='pending_approval'){
+  var row=document.createElement('div');row.className='row';row.style.marginTop='6px';
+  var ok=document.createElement('button');ok.className='primary';ok.style.padding='4px 10px';ok.textContent='Approve';
+  ok.addEventListener('click',function(){approvePost(p.id)});
+  var no=document.createElement('button');no.className='danger';no.style.padding='4px 10px';no.textContent='Reject';
+  no.addEventListener('click',function(){switchTab('approval')});
+  row.appendChild(ok);row.appendChild(no);c.appendChild(row);
+ }
+ return c;
+}
+function renderCalendar(){
+ var week=$('week');week.innerHTML='';
+ for(var i=0;i<7;i++){
+  (function(i){
+   var d=new Date();d.setDate(d.getDate()+i);var k=dayKey(d);
+   var el=document.createElement('div');el.className='day';el.dataset.day=k;
+   var h=document.createElement('b');h.textContent=d.toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric'});
+   el.appendChild(h);
+   el.addEventListener('dragover',function(e){e.preventDefault();el.classList.add('over')});
+   el.addEventListener('dragleave',function(){el.classList.remove('over')});
+   el.addEventListener('drop',async function(e){
+    e.preventDefault();el.classList.remove('over');
+    var id=e.dataTransfer.getData('text/plain');
+    var p=posts.find(function(x){return x.id===id});if(!p)return;
+    var t=new Date(p.scheduled_at);var parts=k.split('-').map(Number);
+    var nd=new Date(parts[0],parts[1]-1,parts[2],t.getHours(),t.getMinutes(),0);
+    try{
+     await api('/api/posts/'+id,{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({scheduled_at:nd.toISOString()})});
+     setMsg('Moved to '+nd.toLocaleString());await loadAll();
+    }catch(err){setMsg(String(err.message||err))}
+   });
+   var dayPosts=posts.filter(function(p){return dayKey(new Date(p.scheduled_at))===k});
+   if(!dayPosts.length){var em=document.createElement('div');em.className='empty';em.textContent='No posts this day';el.appendChild(em)}
+   dayPosts.forEach(function(p){el.appendChild(cardEl(p))});
+   week.appendChild(el);
+  })(i);
+ }
+}
+function renderApproval(){
+ var list=$('approvalList');list.innerHTML='';
+ var pending=posts.filter(function(p){return p.status==='pending_approval'});
+ if(!pending.length){list.innerHTML='<p class="empty">Nothing waiting for approval.</p>';return}
+ pending.forEach(function(p){
+  var item=document.createElement('div');item.className='queue-item';
+  var head=document.createElement('small');head.style.cssText='color:#087f5b;font-weight:800';
+  head.textContent=new Date(p.scheduled_at).toLocaleString()+' · '+(p.channels||[]).join(', ')+' · from '+p.source;
+  var title=document.createElement('p');title.innerHTML='<b>'+esc(p.title)+'</b>';
+  var body=document.createElement('p');body.textContent=p.body;
+  var row=document.createElement('div');row.className='row';
+  var reason=document.createElement('input');reason.type='text';reason.placeholder='Reject reason (sent back to your agent)';reason.style.flex='1';reason.style.minWidth='200px';
+  var ok=document.createElement('button');ok.className='primary';ok.textContent='Approve';
+  ok.addEventListener('click',function(){approvePost(p.id)});
+  var no=document.createElement('button');no.className='danger';no.textContent='Reject';
+  no.addEventListener('click',function(){rejectPost(p.id,reason.value)});
+  row.appendChild(reason);row.appendChild(ok);row.appendChild(no);
+  item.appendChild(head);item.appendChild(title);item.appendChild(body);item.appendChild(row);
+  list.appendChild(item);
+ });
+}
+async function approvePost(id){
+ try{await api('/api/posts/'+id+'/approve',{method:'POST'});setMsg('Approved.');await loadAll()}
+ catch(e){setMsg(String(e.message||e))}
+}
+async function rejectPost(id,reason){
+ try{await api('/api/posts/'+id+'/reject',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({reason:reason||''})});setMsg('Rejected.');await loadAll()}
+ catch(e){setMsg(String(e.message||e))}
+}
+async function loadSettings(){
+ var s=await (await api('/api/settings')).json();
+ $('approvalMode').value=s.approval_mode;
+ $('dailyCap').value=s.daily_post_cap;
+ var list=$('platformList');list.innerHTML='';
+ (s.platforms||[]).forEach(function(pl){
+  var row=document.createElement('div');row.className='platform';
+  var left=document.createElement('span');
+  left.innerHTML='<b>'+esc(pl.name)+'</b> <span class="sub">'+esc(pl.note||'')+'</span>';
+  var badge=document.createElement('span');badge.className='badge'+(pl.connected?'':' off');
+  badge.textContent=pl.connected?'Connected':'Not connected';
+  row.appendChild(left);row.appendChild(badge);list.appendChild(row);
+ });
+}
+async function saveSettings(){
+ try{
+  var s=await (await api('/api/settings',{method:'PUT',headers:{'content-type':'application/json'},
+   body:JSON.stringify({approval_mode:$('approvalMode').value,daily_post_cap:Number($('dailyCap').value)})})).json();
+  $('approvalMode').value=s.approval_mode;$('dailyCap').value=s.daily_post_cap;
+  $('settingsMsg').textContent='Saved.';
+ }catch(e){$('settingsMsg').textContent=String(e.message||e)}
+}
+function switchTab(name){
+ document.querySelectorAll('#tabs button').forEach(function(b){b.classList.toggle('active',b.dataset.tab===name)});
+ ['calendar','approval','create','logs','settings','connect'].forEach(function(t){
+  $('tab-'+t).style.display=t===name?'':'none';
+ });
+}
+document.querySelectorAll('#tabs button').forEach(function(b){
+ b.addEventListener('click',function(){switchTab(b.dataset.tab)});
+});
+document.querySelectorAll('[data-copy]').forEach(function(b){
+ b.addEventListener('click',function(){
+  var t=$(b.dataset.copy).textContent;
+  if(navigator.clipboard)navigator.clipboard.writeText(t);
+  setMsg('Copied: '+t);
+ });
+});
+$('connectBtn').addEventListener('click',connect);
+$('keyInput').addEventListener('keydown',function(e){if(e.key==='Enter')connect()});
+$('disconnectBtn').addEventListener('click',disconnect);
+$('refreshBtn').addEventListener('click',function(){loadAll().then(function(){setMsg('Refreshed.')}).catch(function(e){setMsg(String(e.message||e))})});
+$('publishBtn').addEventListener('click',async function(){
+ try{var out=await (await api('/api/publish-due',{method:'POST'})).json();setMsg('Publish run done: '+out.length+' post(s) processed.');await loadAll()}
+ catch(e){setMsg(String(e.message||e))}
+});
+$('demoBtn').addEventListener('click',async function(){
+ var d=new Date(Date.now()+86400e3);d.setHours(9,0,0,0);
+ try{
+  await api('/api/posts',{method:'POST',headers:{'content-type':'application/json'},
+   body:JSON.stringify({title:'Agent demo post',body:'Hello from my personal AI agent, scheduled through Loopcast.',channels:['bluesky'],scheduled_at:d.toISOString(),source:'agent'})});
+  setMsg('Demo post created — check the approval queue.');await loadAll();
+ }catch(e){setMsg(String(e.message||e))}
+});
+$('createBtn').addEventListener('click',async function(){
+ var channels=Array.prototype.slice.call(document.querySelectorAll('input[name=channel]:checked')).map(function(c){return c.value});
+ var when=$('postWhen').value?new Date($('postWhen').value).toISOString():undefined;
+ try{
+  var p=await (await api('/api/posts',{method:'POST',headers:{'content-type':'application/json'},
+   body:JSON.stringify({title:$('postTitle').value,body:$('postBody').value,channels:channels,scheduled_at:when,source:'ui'})})).json();
+  setMsg('Post created ('+p.status+').');$('postTitle').value='';$('postBody').value='';
+  await loadAll();switchTab(p.status==='pending_approval'?'approval':'calendar');
+ }catch(e){setMsg(String(e.message||e))}
+});
+$('saveSettingsBtn').addEventListener('click',saveSettings);
+(function init(){
+ $('mcpEndpoint').textContent=location.origin+'/mcp';
+ $('restEndpoint').textContent='POST '+location.origin+'/api/posts';
+ var d=new Date(Date.now()+3600e3);
+ d.setMinutes(d.getMinutes()-d.getTimezoneOffset());
+ $('postWhen').value=d.toISOString().slice(0,16);
+ renderCalendar();renderStats();
+ if(key()){loadAll().then(showConnected).catch(function(){})}
+ else showLogin('');
+})();
+</script></body></html>`;

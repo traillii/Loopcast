@@ -4,6 +4,7 @@
 // Storage: D1 binding DB when present, in-memory fallback for local demo/smoke tests.
 // @ts-nocheck -- pragmatic typing; wrangler/esbuild bundles, tsc not in deploy path.
 import { runScheduleCron, runYoutubeLoopbackCron } from './cron';
+import { HTML } from './ui';
 
 export interface Env {
   DB?: D1Database;
@@ -19,7 +20,7 @@ export interface Env {
   YT_UPLOAD_COST?: string;
 }
 
-const memory = { posts: [], logs: [] };
+const memory = { posts: [], logs: [], settings: {} };
 const uid = () => crypto.randomUUID();
 const now = () => new Date().toISOString();
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
@@ -81,12 +82,65 @@ function authorized(req, env) {
   let diff = 0; for (let i = 0; i < key.length; i++) diff |= key.charCodeAt(i) ^ env.API_KEY.charCodeAt(i);
   return diff === 0;
 }
-const CHANNELS = ['bluesky','threads','instagram','facebook','tiktok','xiaohongshu','manual'];
+const CHANNELS = ['bluesky','threads','x','instagram','facebook','tiktok','xiaohongshu','manual'];
+
+// Settings: D1 table (lazily created so deploy alone works on the live DB),
+// overriding env defaults. In-memory mirror for smoke tests / demo.
+const APPROVAL_MODES = ['auto', 'review', 'manual'];
+async function ensureSettingsTable(env) {
+  if (env.DB) await env.DB.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)').run();
+}
+async function getSettings(env) {
+  let stored = {};
+  if (env.DB) {
+    await ensureSettingsTable(env);
+    const { results } = await env.DB.prepare('SELECT key, value FROM settings').all();
+    for (const r of results) stored[r.key] = r.value;
+  } else stored = { ...memory.settings };
+  const mode = APPROVAL_MODES.includes(stored.approval_mode) ? stored.approval_mode
+    : APPROVAL_MODES.includes((env.APPROVAL_MODE || '').toLowerCase()) ? env.APPROVAL_MODE.toLowerCase() : 'review';
+  const capRaw = parseInt(stored.daily_post_cap ?? env.DAILY_POST_CAP ?? '20', 10);
+  return { approval_mode: mode, daily_post_cap: Number.isFinite(capRaw) ? Math.min(1000, Math.max(1, capRaw)) : 20 };
+}
+async function updateSettings(env, input) {
+  const patch = {};
+  if (input.approval_mode !== undefined) {
+    if (!APPROVAL_MODES.includes(input.approval_mode)) throw Object.assign(new Error('approval_mode must be auto, review or manual'), { status: 400 });
+    patch.approval_mode = input.approval_mode;
+  }
+  if (input.daily_post_cap !== undefined) {
+    const cap = Number(input.daily_post_cap);
+    if (!Number.isInteger(cap) || cap < 1 || cap > 1000) throw Object.assign(new Error('daily_post_cap must be an integer 1-1000'), { status: 400 });
+    patch.daily_post_cap = String(cap);
+  }
+  if (!Object.keys(patch).length) throw Object.assign(new Error('nothing to update: send approval_mode and/or daily_post_cap'), { status: 400 });
+  if (env.DB) {
+    await ensureSettingsTable(env);
+    for (const [k, v] of Object.entries(patch)) {
+      await env.DB.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(k, v).run();
+    }
+  } else Object.assign(memory.settings, patch);
+  await log(env, 'settings_updated', patch);
+  return getSettings(env);
+}
+function platformStatus(env) {
+  const bluesky = Boolean(env.BLUESKY_HANDLE && env.BLUESKY_APP_PASSWORD);
+  return [
+    { id: 'bluesky', name: 'Bluesky', connected: bluesky, note: bluesky ? 'Connected as ' + env.BLUESKY_HANDLE : 'Add BLUESKY_HANDLE + BLUESKY_APP_PASSWORD secrets to connect' },
+    { id: 'threads', name: 'Threads', connected: false, note: 'Not connected — Meta developer review required' },
+    { id: 'x', name: 'X', connected: false, note: 'Not connected — API access required' },
+    { id: 'facebook', name: 'Facebook', connected: false, note: 'Not connected — Meta developer review required' },
+    { id: 'instagram', name: 'Instagram', connected: false, note: 'Not connected — Meta developer review required' },
+    { id: 'tiktok', name: 'TikTok', connected: false, note: 'Not connected — developer review required' },
+  ];
+}
+async function settingsResponse(env) {
+  return { ...(await getSettings(env)), platforms: platformStatus(env) };
+}
 function validTime(v) { const d = new Date(v); return Number.isFinite(d.getTime()) ? d.toISOString() : null; }
 
 const SENSITIVE = /(https?:\/\/|www\.|\$\s?\d|€\s?\d|\bprice\b|\bdiscount\b|\bbuy now\b|价格|优惠|折扣|购买)/i;
-function initialStatus(env, body, source) {
-  const mode = (env.APPROVAL_MODE || 'review').toLowerCase();
+function initialStatus(mode, body, source) {
   if (SENSITIVE.test(body)) return 'pending_approval'; // links/price claims always reviewed
   if (mode === 'auto') return 'scheduled';
   if (mode === 'manual') return 'pending_approval';
@@ -97,7 +151,8 @@ async function createPost(env, input, source = 'api') {
   if (!body) throw Object.assign(new Error('body is required'), { status: 400 });
   const when = input.scheduled_at ? validTime(input.scheduled_at) : new Date(Date.now() + 3600e3).toISOString();
   if (!when) throw Object.assign(new Error('scheduled_at must be ISO 8601'), { status: 400 });
-  const cap = Math.max(1, parseInt(env.DAILY_POST_CAP || '20', 10) || 20);
+  const settings = await getSettings(env);
+  const cap = settings.daily_post_cap;
   const dayStart = now().slice(0, 10) + 'T00:00:00.000Z';
   const todayCount = env.DB
     ? (await env.DB.prepare('SELECT COUNT(*) AS n FROM posts WHERE created_at>=?').bind(dayStart).first()).n
@@ -110,7 +165,7 @@ async function createPost(env, input, source = 'api') {
     body: body.slice(0, 5000),
     channels: channels.length ? [...new Set(channels)] : ['bluesky'],
     scheduled_at: when,
-    status: initialStatus(env, body, input.source || source), attempts: 0,
+    status: initialStatus(settings.approval_mode, body, input.source || source), attempts: 0,
     source: input.source || source,
     external_id: null, error: null, reject_reason: null, approved_at: null, published_at: null,
     created_at: now(), updated_at: now()
@@ -233,70 +288,6 @@ async function mcp(env, body) {
   }
   return json({ jsonrpc: '2.0', id: id ?? null, error: { code: -32601, message: 'Method not found' } });
 }
-
-const HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Loopcast — Personal AI Agent Publishing Hub</title>
-<style>body{font-family:Inter,system-ui,sans-serif;margin:0;background:#f6f7f4;color:#17211b}header{padding:28px 24px 8px;max-width:1180px;margin:auto}
-h1{font-size:42px;letter-spacing:-.04em;margin:6px 0}h1 span{color:#087f5b}.sub{color:#5b6a60;line-height:1.6;max-width:760px}
-main{max-width:1180px;margin:auto;padding:16px 24px 48px}.bar{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}
-button,input,textarea,select{font:inherit;border:1px solid #cfd8d1;border-radius:12px;padding:10px 12px;background:#fff}button{cursor:pointer;font-weight:700}
-.primary{background:#087f5b;color:#fff;border-color:#087f5b}.grid{display:grid;grid-template-columns:repeat(7,1fr);gap:10px}
-.day{background:#fff;border:1px solid #e2e7e1;border-radius:16px;min-height:180px;padding:10px}.day.over{outline:3px solid #69db7c}.day b{font-size:13px;color:#5b6a60}
-.card{background:#e6fcf5;border:1px solid #96f2d7;border-radius:12px;padding:9px;margin-top:8px;cursor:grab}.card:active{cursor:grabbing}
-.card small{display:block;color:#087f5b;font-weight:800}.card p{margin:5px 0;font-size:14px;line-height:1.45}.status{font-size:11px;font-weight:900;text-transform:uppercase}
-.panel{background:#fff;border:1px solid #e2e7e1;border-radius:18px;padding:18px;margin-top:16px}code{background:#eef2ef;padding:2px 6px;border-radius:6px}
-.log{font-size:13px;color:#46524b;line-height:1.8}textarea{width:100%;box-sizing:border-box;min-height:70px}
-@media(max-width:900px){.grid{grid-template-columns:repeat(2,1fr)}h1{font-size:32px}}</style></head><body>
-<header><div style="font-weight:900">LOOP<span style="color:#087f5b">CAST</span></div>
-<h1>Your personal AI agent<br><span>publishing hub.</span></h1>
-<p class="sub">Your agent sends content in via MCP or API. Loopcast schedules, publishes, retries and reports back. You supervise on the calendar — drag any card to a new day.</p></header>
-<main>
-<div class="bar"><button class="primary" onclick="addDemo()">＋ Agent: create demo post</button>
-<button onclick="publishDue()">Publish due now</button><button onclick="load()">Refresh</button>
-<span id="msg" style="align-self:center;color:#087f5b;font-weight:700"></span></div>
-<div class="grid" id="week"></div>
-<section class="panel"><h2>Connect your agent</h2>
-<p>MCP endpoint: <code id="mcp"></code> · REST: <code>POST /api/posts</code> · Header: <code>x-api-key</code></p>
-<p class="sub">Tools: create_post, list_queue, reschedule_post, publish_due, get_logs, get_post_status, get_receipt. Agent posts wait for your approval (APPROVAL_MODE=review) unless set to auto; links/price claims always need approval. Channels connect per platform after developer review; Bluesky works first with an app password.</p></section>
-<section class="panel"><h2>Agent log</h2><div class="log" id="logs"></div></section>
-</main>
-<script>
-document.getElementById('mcp').textContent=location.origin+'/mcp';
-let posts=[];
-const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-function apiKey(){let k=sessionStorage.getItem('loopcast_key');if(!k){k=prompt('Enter your Loopcast API key (kept only for this browser session):')||'';if(k)sessionStorage.setItem('loopcast_key',k)}return k}
-async function api(path,opts={}){opts.headers={...(opts.headers||{}),'x-api-key':apiKey()};const r=await fetch(path,opts);
- if(r.status===401){sessionStorage.removeItem('loopcast_key');document.getElementById('msg').textContent='API key rejected — refresh to try again.';throw new Error('unauthorized')}
- return r}
-function dayKey(d){return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')}
-async function load(){try{posts=await(await api('/api/posts')).json();render();
- const logs=await(await api('/api/logs')).json();
- document.getElementById('logs').innerHTML=logs.map(l=>esc(new Date(l.created_at).toLocaleString())+' — <b>'+esc(l.action)+'</b> '+esc(l.detail)).join('<br>')||'No actions yet.'}catch(e){}}
-function render(){const week=document.getElementById('week');week.innerHTML='';
- for(let i=0;i<7;i++){const d=new Date();d.setDate(d.getDate()+i);const key=dayKey(d);
-  const el=document.createElement('div');el.className='day';el.dataset.day=key;
-  el.innerHTML='<b>'+d.toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric'})+'</b>';
-  el.ondragover=e=>{e.preventDefault();el.classList.add('over')};
-  el.ondragleave=()=>el.classList.remove('over');
-  el.ondrop=async e=>{e.preventDefault();el.classList.remove('over');const id=e.dataTransfer.getData('text/plain');
-   const p=posts.find(x=>x.id===id);const t=new Date(p.scheduled_at);const [y,mo,da]=key.split('-').map(Number);
-   const nd=new Date(y,mo-1,da,t.getHours(),t.getMinutes(),0); // keep local wall-clock time
-   await api('/api/posts/'+id,{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({scheduled_at:nd.toISOString()})});
-   document.getElementById('msg').textContent='Moved to '+nd.toLocaleString();load()};
-  posts.filter(p=>dayKey(new Date(p.scheduled_at))===key).forEach(p=>{const c=document.createElement('div');
-   c.className='card';c.draggable=true;c.ondragstart=e=>e.dataTransfer.setData('text/plain',p.id);
-   c.innerHTML='<small>'+esc(new Date(p.scheduled_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}))+' · '+esc(p.channels.join(', '))+'</small><p>'+esc(p.title)+'</p><span class="status">'+esc(p.status)+' · '+esc(p.source)+'</span>'
-    +(p.status==='pending_approval'?'<div style="margin-top:6px;display:flex;gap:6px"><button class="primary" style="padding:4px 10px" onclick="approvePost(\''+p.id+'\')">Approve</button><button style="padding:4px 10px" onclick="rejectPost(\''+p.id+'\')">Reject</button></div>':'')
-    +(p.reject_reason?'<div style="font-size:12px;color:#c92a2a">'+esc(p.reject_reason)+'</div>':'');
-   el.appendChild(c)});
-  week.appendChild(el)}}
-async function addDemo(){const d=new Date(Date.now()+86400e3);d.setHours(9,0,0,0);
- await api('/api/posts',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({title:'Agent demo post',body:'Hello from my personal AI agent, scheduled through Loopcast.',channels:['bluesky'],scheduled_at:d.toISOString(),source:'ui'})});load()}
-async function publishDue(){await api('/api/publish-due',{method:'POST'});load()}
-async function approvePost(id){await api('/api/posts/'+id+'/approve',{method:'POST'});document.getElementById('msg').textContent='Approved';load()}
-async function rejectPost(id){const reason=prompt('Reject reason (sent back to your agent):')||'';await api('/api/posts/'+id+'/reject',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({reason})});load()}
-load();
-</script></body></html>`;
 
 // ---- Legacy Loopcast creator pipeline (kept, now behind API_KEY auth) ----
 const DIFFICULTY_COST = { low: 1.0, mid: 1.6, high: 2.4 };
@@ -423,6 +414,11 @@ export default {
     if (url.pathname === '/api/posts' && req.method === 'GET') return json(await listPosts(env));
     if (url.pathname === '/api/posts' && req.method === 'POST') return json(await createPost(env, await req.json().catch(() => ({}))), 201);
     if (url.pathname === '/api/logs' && req.method === 'GET') return json(await listLogs(env));
+    if (url.pathname === '/api/settings' && req.method === 'GET') return json(await settingsResponse(env));
+    if (url.pathname === '/api/settings' && req.method === 'PUT') {
+      await updateSettings(env, await req.json().catch(() => ({})));
+      return json(await settingsResponse(env));
+    }
     if (url.pathname === '/api/publish-due' && req.method === 'POST') return json(await publishDue(env));
     const act = url.pathname.match(/^\/api\/posts\/([^/]+)\/(approve|reject|receipt)$/);
     if (act && act[2] === 'receipt' && req.method === 'GET') {
