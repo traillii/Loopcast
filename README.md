@@ -51,7 +51,7 @@ MCP (remote, JSON-RPC) at `https://<worker>/mcp`, header `x-api-key: <API_KEY>`:
 ```
 
 Tools: `create_post`, `list_queue`, `reschedule_post`, `publish_due`,
-`get_logs`, `get_post_status`, `get_receipt`.
+`get_logs`, `get_post_status`, `get_receipt`, `get_daily_report`, `collect_metrics`.
 
 REST fallback: `POST /api/posts` with `x-api-key` (or `Authorization: Bearer`).
 All `/api/*` and `/mcp` fail closed without a valid key.
