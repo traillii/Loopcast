@@ -1,5 +1,6 @@
 // Loopcast: personal AI Agent publishing hub (control layer) + legacy creator pipeline.
-// Moat stage 1-2: approval policy + publish receipts/audit. Stage 3 reliability:
+// Moat stage 1-2: approval policy + publish receipts/audit. Stage 4: metrics
+// feedback loop + daily report. Stage 3 reliability:
 // claim-before-publish, retry cap. Stage 5: human supervision calendar UI.
 // Storage: D1 binding DB when present, in-memory fallback for local demo/smoke tests.
 // @ts-nocheck -- pragmatic typing; wrangler/esbuild bundles, tsc not in deploy path.
@@ -20,7 +21,7 @@ export interface Env {
   YT_UPLOAD_COST?: string;
 }
 
-const memory = { posts: [], logs: [], settings: {} };
+const memory = { posts: [], logs: [], settings: {}, metrics: [] };
 const uid = () => crypto.randomUUID();
 const now = () => new Date().toISOString();
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
@@ -257,6 +258,138 @@ async function publishDue(env) {
   return out;
 }
 
+// ---- Data feedback loop (moat stage 4): metrics snapshots + daily report ----
+async function ensureMetricsTable(env) {
+  if (!env.DB) return;
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS post_metrics (
+    id TEXT PRIMARY KEY, post_id TEXT NOT NULL, platform TEXT NOT NULL,
+    likes INTEGER NOT NULL DEFAULT 0, reposts INTEGER NOT NULL DEFAULT 0,
+    replies INTEGER NOT NULL DEFAULT 0, quotes INTEGER NOT NULL DEFAULT 0,
+    fetched_at TEXT NOT NULL)`).run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_post_metrics_post ON post_metrics(post_id, fetched_at)').run();
+}
+async function saveMetric(env, m) {
+  if (!env.DB) { memory.metrics.push(m); return m; }
+  await ensureMetricsTable(env);
+  await env.DB.prepare('INSERT INTO post_metrics(id,post_id,platform,likes,reposts,replies,quotes,fetched_at) VALUES(?,?,?,?,?,?,?,?)')
+    .bind(m.id, m.post_id, m.platform, m.likes, m.reposts, m.replies, m.quotes, m.fetched_at).run();
+  return m;
+}
+async function latestMetrics(env) {
+  const map = {};
+  let rows;
+  if (!env.DB) rows = memory.metrics;
+  else {
+    await ensureMetricsTable(env);
+    rows = (await env.DB.prepare('SELECT * FROM post_metrics ORDER BY fetched_at ASC').all()).results;
+  }
+  for (const r of rows) map[r.post_id] = r; // ascending order: last write is latest snapshot
+  return map;
+}
+function externalUrl(env, p) {
+  const m = String(p.external_id || '').match(/^at:\/\/([^/]+)\/app\.bsky\.feed\.post\/([^/]+)$/);
+  if (!m) return null;
+  return 'https://bsky.app/profile/' + (env.BLUESKY_HANDLE || m[1]) + '/post/' + m[2];
+}
+const engagement = m => m ? (m.likes || 0) + (m.reposts || 0) + (m.replies || 0) + (m.quotes || 0) : 0;
+
+async function collectMetrics(env) {
+  const posts = (await listPosts(env)).filter(p => p.status === 'published' && String(p.external_id || '').startsWith('at://'));
+  const results = [];
+  for (let i = 0; i < posts.length; i += 25) {
+    const chunk = posts.slice(i, i + 25);
+    try {
+      const qs = chunk.map(p => 'uris=' + encodeURIComponent(p.external_id)).join('&');
+      const res = await fetch('https://public.api.bsky.app/xrpc/app.bsky.feed.getPosts?' + qs);
+      if (!res.ok) throw new Error('Bluesky public API ' + res.status);
+      const data = await res.json();
+      const byUri = {};
+      for (const bp of (data.posts || [])) byUri[bp.uri] = bp;
+      for (const p of chunk) {
+        const bp = byUri[p.external_id];
+        if (!bp) { results.push({ post_id: p.id, title: p.title, ok: false, error: 'post not returned by Bluesky public API (deleted?)' }); continue; }
+        const m = {
+          id: uid(), post_id: p.id, platform: 'bluesky',
+          likes: bp.likeCount || 0, reposts: bp.repostCount || 0,
+          replies: bp.replyCount || 0, quotes: bp.quoteCount || 0,
+          fetched_at: now()
+        };
+        await saveMetric(env, m);
+        results.push({ post_id: p.id, title: p.title, ok: true, platform: 'bluesky', likes: m.likes, reposts: m.reposts, replies: m.replies, quotes: m.quotes, engagement: engagement(m), fetched_at: m.fetched_at });
+      }
+    } catch (e) {
+      for (const p of chunk) results.push({ post_id: p.id, title: p.title, ok: false, error: String(e.message || e) });
+    }
+  }
+  const updated = results.filter(r => r.ok).length;
+  await log(env, 'metrics_collected', { checked: posts.length, updated });
+  return { collected_at: now(), checked: posts.length, updated, results };
+}
+
+async function dailyReport(env) {
+  const posts = await listPosts(env);
+  const metrics = await latestMetrics(env);
+  const nowMs = Date.now();
+  const dayAgo = new Date(nowMs - 86400e3).toISOString();
+  const dayAhead = new Date(nowMs + 86400e3).toISOString();
+  const counts = { pending_approval: 0, scheduled: 0, publishing: 0, published: 0, ready: 0, failed: 0, rejected: 0 };
+  for (const p of posts) if (p.status in counts) counts[p.status]++;
+  const withMetrics = p => {
+    const m = metrics[p.id] || null;
+    return {
+      id: p.id, title: p.title, status: p.status, channels: p.channels,
+      scheduled_at: p.scheduled_at, published_at: p.published_at || null,
+      external_id: p.external_id || null, external_url: externalUrl(env, p),
+      metrics: m ? { likes: m.likes, reposts: m.reposts, replies: m.replies, quotes: m.quotes, engagement: engagement(m), fetched_at: m.fetched_at } : null
+    };
+  };
+  const published24 = posts
+    .filter(p => p.status === 'published' && (p.published_at || p.scheduled_at) >= dayAgo)
+    .sort((a, b) => String(b.published_at || b.scheduled_at).localeCompare(String(a.published_at || a.scheduled_at)))
+    .map(withMetrics);
+  const totals = { likes: 0, reposts: 0, replies: 0, quotes: 0, engagement: 0 };
+  for (const p of published24) if (p.metrics) for (const k of Object.keys(totals)) totals[k] += p.metrics[k] || 0;
+  const topPost = published24.filter(p => p.metrics).sort((a, b) => b.metrics.engagement - a.metrics.engagement)[0] || null;
+  const upcoming = posts
+    .filter(p => p.status === 'scheduled' && p.scheduled_at > now() && p.scheduled_at <= dayAhead)
+    .sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at))
+    .map(p => ({ id: p.id, title: p.title, channels: p.channels, scheduled_at: p.scheduled_at }));
+  const failures = posts.filter(p => p.status === 'failed')
+    .map(p => ({ id: p.id, title: p.title, error: p.error, attempts: p.attempts, scheduled_at: p.scheduled_at }));
+
+  const recommendations = [];
+  if (counts.pending_approval) recommendations.push(counts.pending_approval + ' post(s) waiting for human approval — approve or reject them so the agent can learn from the decision.');
+  if (failures.length) recommendations.push(failures.length + ' failed post(s) need attention — check the error, fix the cause, then reschedule to retry.');
+  const noMetrics = published24.filter(p => !p.metrics).length;
+  if (noMetrics) recommendations.push(noMetrics + ' published post(s) have no metrics snapshot yet — run collect_metrics to refresh engagement data.');
+  if (!upcoming.length) recommendations.push('Nothing scheduled in the next 24h — queue tomorrow\'s posts so the loop keeps running.');
+  // Best posting hour (UTC) once there is enough measured data.
+  const measured = posts.filter(p => p.status === 'published' && metrics[p.id]);
+  if (measured.length >= 5) {
+    const byHour = {};
+    for (const p of measured) {
+      const h = new Date(p.published_at || p.scheduled_at).getUTCHours();
+      byHour[h] = byHour[h] || { n: 0, eng: 0 };
+      byHour[h].n++; byHour[h].eng += engagement(metrics[p.id]);
+    }
+    const best = Object.entries(byHour).sort((a, b) => (b[1].eng / b[1].n) - (a[1].eng / a[1].n))[0];
+    recommendations.push('Best posting hour so far: ' + String(best[0]).padStart(2, '0') + ':00 UTC (avg engagement ' + (best[1].eng / best[1].n).toFixed(1) + ' across ' + best[1].n + ' post(s)) — bias scheduling toward it.');
+  } else {
+    recommendations.push('Not enough measured posts yet for timing/topic patterns (' + measured.length + '/5) — keep publishing and collecting metrics.');
+  }
+  if (topPost && topPost.metrics.engagement > 0) recommendations.push('Top post got ' + topPost.metrics.engagement + ' engagement: "' + topPost.title + '" — make more like it.');
+
+  const summary = 'Last 24h: ' + published24.length + ' published (' + totals.likes + ' likes, ' + totals.reposts + ' reposts, '
+    + totals.replies + ' replies), ' + counts.pending_approval + ' pending approval, ' + upcoming.length
+    + ' scheduled in the next 24h, ' + failures.length + ' failed.'
+    + (topPost ? ' Top post: "' + topPost.title + '" (' + topPost.metrics.engagement + ' engagement).' : '');
+  return {
+    date: now().slice(0, 10), generated_at: now(), counts,
+    published_last_24h: published24, totals, top_post: topPost,
+    upcoming_next_24h: upcoming, failures, recommendations, summary
+  };
+}
+
 const TOOLS = [
   { name: 'create_post', description: 'Create and schedule a post for the personal agent hub', inputSchema: { type: 'object', properties: { title: { type: 'string' }, body: { type: 'string' }, channels: { type: 'array', items: { type: 'string' } }, scheduled_at: { type: 'string', description: 'ISO 8601 UTC' } }, required: ['body'] } },
   { name: 'list_queue', description: 'List scheduled and recent posts', inputSchema: { type: 'object', properties: {} } },
@@ -264,7 +397,9 @@ const TOOLS = [
   { name: 'publish_due', description: 'Publish all due posts now (connected channels only)', inputSchema: { type: 'object', properties: {} } },
   { name: 'get_logs', description: 'Read recent agent action logs', inputSchema: { type: 'object', properties: {} } },
   { name: 'get_post_status', description: 'Get one post status (pending_approval/scheduled/published/failed/rejected)', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
-  { name: 'get_receipt', description: 'Get full lifecycle receipt (audit events) for one post', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } }
+  { name: 'get_receipt', description: 'Get full lifecycle receipt (audit events) for one post', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
+  { name: 'get_daily_report', description: 'Daily report: counts, last-24h published with engagement metrics, top post, upcoming, failures, recommendations. Read every morning and adjust topics/timing.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'collect_metrics', description: 'Collect fresh engagement metrics (likes/reposts/replies/quotes) for published Bluesky posts now', inputSchema: { type: 'object', properties: {} } }
 ];
 
 async function mcp(env, body) {
@@ -283,6 +418,8 @@ async function mcp(env, body) {
     else if (name === 'get_logs') result = await listLogs(env);
     else if (name === 'get_post_status') { const p = await getPost(env, args.id); result = p ? { id: p.id, status: p.status, scheduled_at: p.scheduled_at, external_id: p.external_id, error: p.error, reject_reason: p.reject_reason } : { error: 'not found' }; }
     else if (name === 'get_receipt') result = (await postReceipt(env, args.id)) || { error: 'not found' };
+    else if (name === 'get_daily_report') result = await dailyReport(env);
+    else if (name === 'collect_metrics') result = await collectMetrics(env);
     else return json({ jsonrpc: '2.0', id: id ?? null, error: { code: -32602, message: 'Unknown tool ' + name } });
     return reply({ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] });
   }
@@ -420,6 +557,8 @@ export default {
       return json(await settingsResponse(env));
     }
     if (url.pathname === '/api/publish-due' && req.method === 'POST') return json(await publishDue(env));
+    if (url.pathname === '/api/metrics/collect' && req.method === 'POST') return json(await collectMetrics(env));
+    if (url.pathname === '/api/report/daily' && req.method === 'GET') return json(await dailyReport(env));
     const act = url.pathname.match(/^\/api\/posts\/([^/]+)\/(approve|reject|receipt)$/);
     if (act && act[2] === 'receipt' && req.method === 'GET') {
       const r = await postReceipt(env, act[1]);
@@ -441,6 +580,7 @@ export default {
       out.hub = await publishDue(env);
       if (env.DB && (mode === 'all' || mode === 'schedule')) out.schedule = await runScheduleCron(env, nowSec);
       if (env.DB && (mode === 'all' || mode === 'loopback')) out.loopback = await runYoutubeLoopbackCron(env, nowSec);
+      if (mode === 'all' || mode === 'metrics') out.metrics = await collectMetrics(env);
       return json(out);
     }
     const legacy = await legacyRoutes(req, env, url);
@@ -459,7 +599,10 @@ export default {
   async scheduled(event, env, ctx) {
     const nowSec = Math.floor(Date.now() / 1000);
     if (event.cron === '0 2 * * *') {
-      if (env.DB) ctx.waitUntil(runYoutubeLoopbackCron(env, nowSec));
+      ctx.waitUntil((async () => {
+        await collectMetrics(env); // daily engagement snapshots feed the report
+        if (env.DB) await runYoutubeLoopbackCron(env, nowSec);
+      })());
     } else {
       ctx.waitUntil((async () => {
         await publishDue(env);

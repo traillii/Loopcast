@@ -1,5 +1,5 @@
 // Loopcast console UI: login, stats, calendar, approval queue, create form,
-// agent log, settings, connect-agent. Single page, no build step.
+// daily report, agent log, settings, connect-agent. Single page, no build step.
 // @ts-nocheck
 export const HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Loopcast — Personal AI Agent Publishing Hub</title>
@@ -75,6 +75,7 @@ code{background:#eef2ef;padding:2px 6px;border-radius:6px;word-break:break-all}
 <button data-tab="calendar" class="active">Calendar</button>
 <button data-tab="approval">Approval queue</button>
 <button data-tab="create">Create post</button>
+<button data-tab="report">Daily report</button>
 <button data-tab="logs">Agent log</button>
 <button data-tab="settings">Settings</button>
 <button data-tab="connect">Connect agent</button>
@@ -117,6 +118,16 @@ code{background:#eef2ef;padding:2px 6px;border-radius:6px;word-break:break-all}
 </div>
 </section>
 
+
+<section id="tab-report" style="display:none">
+<div class="panel"><h2>Daily report</h2>
+<p class="sub" id="reportSummary">Connect with your API key to load today\'s report.</p>
+<div class="bar"><button class="primary" id="collectBtn">Collect metrics now</button>
+<button id="reportRefreshBtn">Refresh report</button><span id="reportMsg"></span></div>
+<div id="reportBody"></div>
+</div>
+</section>
+
 <section id="tab-logs" style="display:none">
 <div class="panel"><h2>Agent log</h2><div class="log" id="logs">Connect with your API key to load logs.</div></div>
 </section>
@@ -142,7 +153,7 @@ code{background:#eef2ef;padding:2px 6px;border-radius:6px;word-break:break-all}
 <p>MCP endpoint: <code id="mcpEndpoint"></code> <button data-copy="mcpEndpoint">Copy</button></p>
 <p>REST create post: <code id="restEndpoint"></code> <button data-copy="restEndpoint">Copy</button></p>
 <p>Auth header: <code>x-api-key: YOUR_API_KEY</code></p>
-<p class="sub">MCP tools: create_post, list_queue, reschedule_post, publish_due, get_logs, get_post_status, get_receipt. Your agent submits content, you approve it here, Loopcast publishes at the scheduled time and your agent reads the receipt back.</p>
+<p class="sub">MCP tools: create_post, list_queue, reschedule_post, publish_due, get_logs, get_post_status, get_receipt, get_daily_report, collect_metrics. Your agent submits content, you approve it here, Loopcast publishes at the scheduled time and your agent reads the receipt back.</p>
 </div>
 </section>
 
@@ -190,6 +201,7 @@ async function loadAll(){
  var logs=await (await api('/api/logs')).json();
  $('logs').innerHTML=logs.length?logs.map(function(l){return esc(new Date(l.created_at).toLocaleString())+' — <b>'+esc(l.action)+'</b> '+esc(l.detail)}).join('<br>'):'No actions yet.';
  await loadSettings();
+ await loadReport();
 }
 function renderStats(){
  var n=function(s){return posts.filter(function(p){return p.status===s}).length};
@@ -275,6 +287,48 @@ async function rejectPost(id,reason){
  try{await api('/api/posts/'+id+'/reject',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({reason:reason||''})});setMsg('Rejected.');await loadAll()}
  catch(e){setMsg(String(e.message||e))}
 }
+
+function reportList(title, items, renderItem){
+ var h='<h3 style="margin:16px 0 6px">'+esc(title)+'</h3>';
+ if(!items.length)return h+'<p class="empty">None.</p>';
+ return h+items.map(renderItem).join('');
+}
+async function loadReport(){
+ var r=await (await api('/api/report/daily')).json();
+ $('reportSummary').textContent=r.summary;
+ var c=r.counts||{},t=r.totals||{};
+ var html='<p><b>'+esc(r.date)+'</b> · Pending '+c.pending_approval+' · Scheduled '+c.scheduled
+  +' · Published '+c.published+' · Failed '+c.failed+' · Rejected '+c.rejected+'</p>'
+  +'<p>Last 24h engagement: <b>'+(t.likes||0)+' likes · '+(t.reposts||0)+' reposts · '+(t.replies||0)+' replies · '+(t.quotes||0)+' quotes</b></p>';
+ if(r.top_post){
+  html+='<p>Top post: <b>'+esc(r.top_post.title)+'</b> ('+r.top_post.metrics.engagement+' engagement)'
+   +(r.top_post.external_url?' — <a href="'+esc(r.top_post.external_url)+'" target="_blank" rel="noopener">view on Bluesky</a>':'')+'</p>';
+ }
+ html+=reportList('Published last 24h',r.published_last_24h||[],function(p){
+  var m=p.metrics;
+  return '<div class="queue-item"><p><b>'+esc(p.title)+'</b></p><p class="sub">'
+   +(m?m.likes+' likes · '+m.reposts+' reposts · '+m.replies+' replies · '+m.quotes+' quotes':'no metrics yet — collect now')
+   +(p.external_url?' · <a href="'+esc(p.external_url)+'" target="_blank" rel="noopener">Bluesky</a>':'')+'</p></div>';
+ });
+ html+=reportList('Upcoming next 24h',r.upcoming_next_24h||[],function(p){
+  return '<div class="queue-item"><p><b>'+esc(p.title)+'</b></p><p class="sub">'+esc(new Date(p.scheduled_at).toLocaleString())+' · '+esc((p.channels||[]).join(', '))+'</p></div>';
+ });
+ html+=reportList('Failures needing attention',r.failures||[],function(p){
+  return '<div class="queue-item"><p><b>'+esc(p.title)+'</b></p><p class="sub" style="color:#c92a2a">'+esc(p.error||'failed')+' (attempts '+p.attempts+')</p></div>';
+ });
+ html+=reportList('Recommendations',r.recommendations||[],function(x){
+  return '<div class="queue-item"><p>'+esc(x)+'</p></div>';
+ });
+ $('reportBody').innerHTML=html;
+}
+async function collectMetricsNow(){
+ try{
+  var out=await (await api('/api/metrics/collect',{method:'POST'})).json();
+  $('reportMsg').textContent='Collected metrics for '+out.updated+'/'+out.checked+' published post(s).';
+  await loadReport();
+ }catch(e){$('reportMsg').textContent=String(e.message||e)}
+}
+
 async function loadSettings(){
  var s=await (await api('/api/settings')).json();
  $('approvalMode').value=s.approval_mode;
@@ -299,7 +353,7 @@ async function saveSettings(){
 }
 function switchTab(name){
  document.querySelectorAll('#tabs button').forEach(function(b){b.classList.toggle('active',b.dataset.tab===name)});
- ['calendar','approval','create','logs','settings','connect'].forEach(function(t){
+ ['calendar','approval','create','report','logs','settings','connect'].forEach(function(t){
   $('tab-'+t).style.display=t===name?'':'none';
  });
 }
@@ -340,6 +394,8 @@ $('createBtn').addEventListener('click',async function(){
  }catch(e){setMsg(String(e.message||e))}
 });
 $('saveSettingsBtn').addEventListener('click',saveSettings);
+$('collectBtn').addEventListener('click',collectMetricsNow);
+$('reportRefreshBtn').addEventListener('click',function(){loadReport().catch(function(e){$('reportMsg').textContent=String(e.message||e)})});
 (function init(){
  $('mcpEndpoint').textContent=location.origin+'/mcp';
  $('restEndpoint').textContent='POST '+location.origin+'/api/posts';
