@@ -9,7 +9,7 @@ import { HTML } from './ui';
 
 export interface Env {
   DB?: D1Database;
-  MEDIA_BUCKET?: R2Bucket;
+  MEDIA_KV?: KVNamespace;
   API_KEY?: string;
   ALLOW_OPEN_DEMO?: string;
   APPROVAL_MODE?: string; // auto | review (default) | manual
@@ -21,22 +21,323 @@ export interface Env {
   YT_UPLOAD_COST?: string;
 }
 
-const memory = { posts: [], logs: [], settings: {}, metrics: [] };
+const memory = { posts: [], logs: [], settings: {}, metrics: [], media: [] };
 const uid = () => crypto.randomUUID();
 const now = () => new Date().toISOString();
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-headers': 'content-type,authorization,x-api-key', 'access-control-allow-methods': 'GET,POST,PATCH,DELETE,OPTIONS' }
 });
 
+// ---- Media (images): layered storage ----
+// Default: external URL media (agent hosts the file, we store only the link).
+// Fallback: uploaded bytes in Workers KV (MEDIA_KV). Metadata in D1/memory.
+// External URL media works with no KV binding at all.
+const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+const MEDIA_MAX_BYTES = 10 * 1024 * 1024;
+const BLUESKY_IMAGE_MAX_BYTES = 1000000; // Bluesky blob limit per image
+let mediaSchemaReady = false;
+async function ensureMediaSchema(env) {
+  if (!env.DB || mediaSchemaReady) return;
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS media (
+    id TEXT PRIMARY KEY, filename TEXT NOT NULL, content_type TEXT NOT NULL,
+    size INTEGER NOT NULL, alt TEXT, created_at TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'kv', external_url TEXT)`).run();
+  // Pre-existing media tables (earlier builds) gain the layered-storage columns.
+  try { await env.DB.prepare("ALTER TABLE media ADD COLUMN source TEXT NOT NULL DEFAULT 'kv'").run(); } catch (e) { /* already there */ }
+  try { await env.DB.prepare('ALTER TABLE media ADD COLUMN external_url TEXT').run(); } catch (e) { /* already there */ }
+  try { await env.DB.prepare("ALTER TABLE posts ADD COLUMN media_ids TEXT NOT NULL DEFAULT '[]'").run(); }
+  catch (e) { /* column already exists on migrated DBs */ }
+  mediaSchemaReady = true;
+}
+function parseMediaIds(v) {
+  if (Array.isArray(v)) return v;
+  try { const a = JSON.parse(v || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; }
+}
+function decoratePost(p) {
+  if (!p) return p;
+  p.media_ids = parseMediaIds(p.media_ids);
+  p.media_urls = p.media_ids.map(id => '/api/media/' + id);
+  return p;
+}
+function normalizeMedia(m) {
+  if (!m) return m;
+  return { ...m, source: m.source === 'url' ? 'url' : 'kv', external_url: m.external_url || null };
+}
+function mediaResponse(m) {
+  m = normalizeMedia(m);
+  const warnings = m.size > BLUESKY_IMAGE_MAX_BYTES
+    ? ['MEDIA_TOO_LARGE_FOR_BLUESKY: image is ' + m.size + ' bytes, Bluesky limit is ' + BLUESKY_IMAGE_MAX_BYTES + ' bytes; compress/resize before publishing to Bluesky']
+    : [];
+  return { ...m, url: '/api/media/' + m.id, bluesky_ready: !warnings.length, warnings };
+}
+async function getMediaMeta(env, id) {
+  if (!env.DB) return normalizeMedia(memory.media.find(m => m.id === id) || null);
+  await ensureMediaSchema(env);
+  return normalizeMedia(await env.DB.prepare('SELECT * FROM media WHERE id=?').bind(id).first());
+}
+async function saveMediaMeta(env, meta) {
+  if (!env.DB) { memory.media.unshift(meta); return meta; }
+  await ensureMediaSchema(env);
+  await env.DB.prepare('INSERT INTO media(id,filename,content_type,size,alt,created_at,source,external_url) VALUES(?,?,?,?,?,?,?,?)')
+    .bind(meta.id, meta.filename, meta.content_type, meta.size, meta.alt, meta.created_at, meta.source, meta.external_url).run();
+  return meta;
+}
+async function listMedia(env) {
+  let rows;
+  if (!env.DB) rows = [...memory.media].sort((a, b) => b.created_at.localeCompare(a.created_at));
+  else {
+    await ensureMediaSchema(env);
+    rows = (await env.DB.prepare('SELECT * FROM media ORDER BY created_at DESC LIMIT 100').all()).results;
+  }
+  return rows.map(m => mediaResponse(m));
+}
+function mediaStorageError() {
+  return Object.assign(new Error('MEDIA_STORAGE_NOT_CONFIGURED: KV namespace is not bound (MEDIA_KV); uploaded media is unavailable, but external URL media works via POST /api/media/url'), { status: 503 });
+}
+
+// SSRF guard for external media: https only, no embedded credentials, and no
+// localhost / private / reserved IP hostnames. Applied to the initial URL and
+// to every redirect hop (redirects are followed manually, max 5).
+function isBlockedHost(hostname) {
+  let h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if (v4.slice(1).some(x => Number(x) > 255)) return true;
+    return a === 0 || a === 10 || a === 127 || a >= 224
+      || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && (b === 168 || b === 0)) || (a === 198 && (b === 18 || b === 19 || b === 51))
+      || (a === 203 && b === 0) || (a === 100 && b >= 64 && b <= 127);
+  }
+  if (h.includes(':')) { // IPv6 literal
+    if (h === '::1' || h === '::' || h.startsWith('fe8') || h.startsWith('fe9') || h.startsWith('fea') || h.startsWith('feb')
+      || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('ff') || h.startsWith('2001:db8')) return true;
+    const mapped = h.match(/::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+    if (mapped) return isBlockedHost(mapped[1]);
+    return false;
+  }
+  return false;
+}
+function validateExternalUrl(raw) {
+  let u;
+  try { u = new URL(String(raw || '')); }
+  catch (e) { throw Object.assign(new Error('MEDIA_INVALID_URL: not a valid URL'), { status: 400 }); }
+  if (u.protocol !== 'https:') {
+    throw Object.assign(new Error('MEDIA_INVALID_URL: external media URL must use https'), { status: 400 });
+  }
+  if (u.username || u.password) {
+    throw Object.assign(new Error('MEDIA_INVALID_URL: URLs with embedded credentials are not allowed'), { status: 400 });
+  }
+  if (isBlockedHost(u.hostname)) {
+    throw Object.assign(new Error('MEDIA_URL_BLOCKED: localhost/private/reserved hosts are not allowed for external media'), { status: 400 });
+  }
+  return u;
+}
+async function fetchExternal(url, init = {}) {
+  let current = validateExternalUrl(url);
+  for (let hop = 0; hop <= 5; hop++) {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
+    let res;
+    try {
+      res = await fetch(current.href, { ...init, redirect: 'manual', signal: ctrl ? ctrl.signal : undefined });
+    } finally { if (timer) clearTimeout(timer); }
+    if ([301, 302, 303, 307, 308].includes(res.status)) {
+      const loc = res.headers.get('location');
+      if (!loc) return res;
+      if (res.body && typeof res.body.cancel === 'function') { try { await res.body.cancel(); } catch (e) {} }
+      // 303 (and 301/302 for non-GET) switch to GET; our probes are HEAD/GET.
+      if (res.status === 303 || ((res.status === 301 || res.status === 302) && init.method && init.method !== 'GET' && init.method !== 'HEAD')) {
+        init = { ...init, method: 'GET', body: undefined };
+      }
+      current = validateExternalUrl(new URL(loc, current).href); // re-check every hop
+      continue;
+    }
+    return res;
+  }
+  throw new Error('MEDIA_FETCH_FAILED: too many redirects fetching external media');
+}
+function headerContentType(res) {
+  return (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+}
+async function probeExternalImage(u) {
+  // HEAD first; fall back to a 1-byte range GET when HEAD is unsupported or
+  // does not declare a content type. Returns { content_type, size } (size 0
+  // when the host does not declare it; publish re-validates the real bytes).
+  let res = await fetchExternal(u.href, { method: 'HEAD' }).catch(e => {
+    if (/MEDIA_(INVALID_URL|URL_BLOCKED)/.test(String(e.message || e))) throw e;
+    return null;
+  });
+  let contentType = res ? headerContentType(res) : '';
+  let size = res ? parseInt(res.headers.get('content-length') || '', 10) : NaN;
+  if (!res || res.status === 405 || res.status === 501 || !contentType) {
+    res = await fetchExternal(u.href, { method: 'GET', headers: { range: 'bytes=0-0' } }).catch(e => {
+      if (/MEDIA_(INVALID_URL|URL_BLOCKED)/.test(String(e.message || e))) throw e;
+      throw Object.assign(new Error('MEDIA_FETCH_FAILED: could not fetch external media URL (' + String(e.message || e) + ')'), { status: 400 });
+    });
+    contentType = headerContentType(res);
+    const range = res.headers.get('content-range') || '';
+    const total = range.match(/\/(\d+)\s*$/);
+    size = total ? parseInt(total[1], 10)
+      : res.status === 200 ? parseInt(res.headers.get('content-length') || '', 10) : NaN;
+    if (res.body && typeof res.body.cancel === 'function') { try { await res.body.cancel(); } catch (e) {} }
+  }
+  if (!res.ok && res.status !== 206) {
+    throw Object.assign(new Error('MEDIA_FETCH_FAILED: external media URL returned HTTP ' + res.status), { status: 400 });
+  }
+  if (!IMAGE_TYPES.includes(contentType)) {
+    throw Object.assign(new Error('MEDIA_FETCH_FAILED: external URL content-type "' + (contentType || 'unknown') + '" is not a supported image (jpeg, png, webp, gif)'), { status: 400 });
+  }
+  return { content_type: contentType, size: Number.isFinite(size) && size > 0 ? size : 0 };
+}
+async function registerUrlMedia(env, input) {
+  const u = validateExternalUrl(input && input.url);
+  const probe = await probeExternalImage(u);
+  let filename = String((input && input.filename) || '').trim();
+  if (!filename) {
+    try { filename = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || 'image'); }
+    catch (e) { filename = 'image'; }
+  }
+  const meta = {
+    id: uid(), filename: filename.slice(0, 200), content_type: probe.content_type,
+    size: probe.size, alt: String((input && (input.alt || input.alt_text)) || '').slice(0, 1000) || null,
+    created_at: now(), source: 'url', external_url: u.href
+  };
+  await saveMediaMeta(env, meta);
+  await log(env, 'media_registered_url', { media_id: meta.id, filename: meta.filename, content_type: meta.content_type, size: meta.size, external_url: meta.external_url });
+  return mediaResponse(meta);
+}
+async function uploadMedia(env, req) {
+  if (!env.MEDIA_KV) throw mediaStorageError();
+  const url = new URL(req.url);
+  let bytes, contentType, filename, alt;
+  const ct = (req.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (ct === 'multipart/form-data') {
+    const form = await req.formData().catch(() => null);
+    const file = form && (form.get('file') || form.get('media') || form.get('image'));
+    if (!file || typeof file.arrayBuffer !== 'function') {
+      throw Object.assign(new Error('multipart upload needs a file field named "file"'), { status: 400 });
+    }
+    bytes = new Uint8Array(await file.arrayBuffer());
+    contentType = (file.type || '').split(';')[0].trim().toLowerCase();
+    filename = file.name || 'image';
+    alt = form.get('alt') || form.get('alt_text') || '';
+  } else {
+    bytes = new Uint8Array(await req.arrayBuffer());
+    contentType = ct;
+    filename = req.headers.get('x-filename') || url.searchParams.get('filename') || 'image';
+    alt = req.headers.get('x-alt-text') || url.searchParams.get('alt') || '';
+  }
+  if (!IMAGE_TYPES.includes(contentType)) {
+    throw Object.assign(new Error('unsupported media type "' + (contentType || 'unknown') + '": use jpeg, png, webp or gif'), { status: 415 });
+  }
+  if (!bytes.length) throw Object.assign(new Error('empty file'), { status: 400 });
+  if (bytes.length > MEDIA_MAX_BYTES) {
+    throw Object.assign(new Error('MEDIA_TOO_LARGE: ' + bytes.length + ' bytes exceeds the 10MB upload limit'), { status: 413 });
+  }
+  const meta = {
+    id: uid(), filename: String(filename).slice(0, 200), content_type: contentType,
+    size: bytes.length, alt: String(alt || '').slice(0, 1000) || null, created_at: now(),
+    source: 'kv', external_url: null
+  };
+  await env.MEDIA_KV.put('media/' + meta.id, bytes, {
+    metadata: { content_type: contentType, filename: meta.filename.slice(0, 100) }
+  });
+  try { await saveMediaMeta(env, meta); }
+  catch (e) { try { await env.MEDIA_KV.delete('media/' + meta.id); } catch (_) {} throw e; }
+  await log(env, 'media_uploaded', { media_id: meta.id, filename: meta.filename, content_type: meta.content_type, size: meta.size });
+  return mediaResponse(meta);
+}
+async function serveMedia(env, id) {
+  const meta = await getMediaMeta(env, id);
+  if (!meta) return null;
+  if (meta.source === 'url') {
+    const target = validateExternalUrl(meta.external_url); // re-check stored link
+    return new Response(null, {
+      status: 302,
+      headers: { location: target.href, 'cache-control': 'public, max-age=300' }
+    });
+  }
+  if (!env.MEDIA_KV) throw mediaStorageError();
+  let bytes = null, kvContentType = null;
+  if (typeof env.MEDIA_KV.getWithMetadata === 'function') {
+    const got = await env.MEDIA_KV.getWithMetadata('media/' + id, { type: 'arrayBuffer' });
+    if (got) { bytes = got.value; kvContentType = got.metadata && got.metadata.content_type; }
+  } else {
+    bytes = await env.MEDIA_KV.get('media/' + id, 'arrayBuffer');
+  }
+  if (!bytes) return null;
+  const safeName = String(meta.filename || 'image').replace(/[^A-Za-z0-9._-]/g, '_');
+  return new Response(bytes, {
+    headers: {
+      'content-type': meta.content_type || kvContentType || 'application/octet-stream',
+      'cache-control': 'public, max-age=31536000, immutable',
+      'content-disposition': 'inline; filename="' + safeName + '"'
+    }
+  });
+}
+async function deleteMedia(env, id) {
+  const meta = await getMediaMeta(env, id);
+  if (!meta) return false;
+  if (meta.source === 'kv') {
+    if (!env.MEDIA_KV) throw mediaStorageError();
+    await env.MEDIA_KV.delete('media/' + id);
+  }
+  if (!env.DB) memory.media = memory.media.filter(m => m.id !== id);
+  else await env.DB.prepare('DELETE FROM media WHERE id=?').bind(id).run();
+  await log(env, 'media_deleted', { media_id: id, filename: meta.filename, source: meta.source });
+  return true;
+}
+// Resolve publishable bytes from either layer. External bytes are fetched at
+// publish time (link must still be alive) and fully re-validated.
+async function resolveMediaBytes(env, meta) {
+  if (meta.size > BLUESKY_IMAGE_MAX_BYTES) {
+    throw new Error('MEDIA_TOO_LARGE_FOR_BLUESKY: image ' + meta.filename + ' is ' + meta.size + ' bytes, Bluesky limit is ' + BLUESKY_IMAGE_MAX_BYTES + ' bytes');
+  }
+  if (meta.source === 'url') {
+    let res;
+    try { res = await fetchExternal(meta.external_url, { method: 'GET' }); }
+    catch (e) {
+      if (/^MEDIA_/.test(String(e.message || e))) throw e;
+      throw new Error('MEDIA_FETCH_FAILED: could not fetch external media ' + meta.id + ' (' + String(e.message || e) + ')');
+    }
+    if (!res.ok) throw new Error('MEDIA_FETCH_FAILED: external media ' + meta.id + ' returned HTTP ' + res.status + ' at publish time');
+    const contentType = headerContentType(res);
+    if (!IMAGE_TYPES.includes(contentType)) {
+      throw new Error('MEDIA_FETCH_FAILED: external media ' + meta.id + ' content-type "' + (contentType || 'unknown') + '" is not a supported image at publish time');
+    }
+    const declared = parseInt(res.headers.get('content-length') || '', 10);
+    if (Number.isFinite(declared) && declared > BLUESKY_IMAGE_MAX_BYTES) {
+      throw new Error('MEDIA_TOO_LARGE_FOR_BLUESKY: image ' + meta.filename + ' is ' + declared + ' bytes, Bluesky limit is ' + BLUESKY_IMAGE_MAX_BYTES + ' bytes');
+    }
+    const bytes = await res.arrayBuffer();
+    if (!bytes.byteLength) throw new Error('MEDIA_FETCH_FAILED: external media ' + meta.id + ' returned an empty body at publish time');
+    if (bytes.byteLength > BLUESKY_IMAGE_MAX_BYTES) {
+      throw new Error('MEDIA_TOO_LARGE_FOR_BLUESKY: image ' + meta.filename + ' is ' + bytes.byteLength + ' bytes, Bluesky limit is ' + BLUESKY_IMAGE_MAX_BYTES + ' bytes');
+    }
+    return { bytes, content_type: contentType };
+  }
+  if (!env.MEDIA_KV) throw mediaStorageError();
+  const bytes = await env.MEDIA_KV.get('media/' + meta.id, 'arrayBuffer');
+  if (!bytes) throw new Error('MEDIA_NOT_FOUND: media ' + meta.id + ' bytes missing from KV storage');
+  if (bytes.byteLength > BLUESKY_IMAGE_MAX_BYTES) {
+    throw new Error('MEDIA_TOO_LARGE_FOR_BLUESKY: image ' + meta.filename + ' is ' + bytes.byteLength + ' bytes, Bluesky limit is ' + BLUESKY_IMAGE_MAX_BYTES + ' bytes');
+  }
+  return { bytes, content_type: meta.content_type };
+}
+
 async function listPosts(env) {
-  if (!env.DB) return [...memory.posts].sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at));
+  if (!env.DB) return [...memory.posts].sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at)).map(decoratePost);
+  await ensureMediaSchema(env);
   const { results } = await env.DB.prepare('SELECT * FROM posts ORDER BY scheduled_at ASC').all();
-  return results.map(r => ({ ...r, channels: JSON.parse(r.channels || '[]') }));
+  return results.map(r => decoratePost({ ...r, channels: JSON.parse(r.channels || '[]') }));
 }
 async function getPost(env, id) {
-  if (!env.DB) return memory.posts.find(p => p.id === id) || null;
+  if (!env.DB) return decoratePost(memory.posts.find(p => p.id === id) || null);
+  await ensureMediaSchema(env);
   const r = await env.DB.prepare('SELECT * FROM posts WHERE id=?').bind(id).first();
-  return r ? { ...r, channels: JSON.parse(r.channels || '[]') } : null;
+  return r ? decoratePost({ ...r, channels: JSON.parse(r.channels || '[]') }) : null;
 }
 async function savePost(env, p) {
   if (!env.DB) {
@@ -44,11 +345,13 @@ async function savePost(env, p) {
     if (i >= 0) memory.posts[i] = p; else memory.posts.push(p);
     return p;
   }
-  await env.DB.prepare(`INSERT INTO posts(id,title,body,channels,scheduled_at,status,source,external_id,error,attempts,reject_reason,approved_at,published_at,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,body=excluded.body,channels=excluded.channels,
+  await ensureMediaSchema(env);
+  decoratePost(p);
+  await env.DB.prepare(`INSERT INTO posts(id,title,body,channels,media_ids,scheduled_at,status,source,external_id,error,attempts,reject_reason,approved_at,published_at,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,body=excluded.body,channels=excluded.channels,media_ids=excluded.media_ids,
     scheduled_at=excluded.scheduled_at,status=excluded.status,source=excluded.source,external_id=excluded.external_id,error=excluded.error,attempts=excluded.attempts,
     reject_reason=excluded.reject_reason,approved_at=excluded.approved_at,published_at=excluded.published_at,updated_at=excluded.updated_at`)
-    .bind(p.id, p.title, p.body, JSON.stringify(p.channels), p.scheduled_at, p.status, p.source, p.external_id || null, p.error || null, p.attempts || 0,
+    .bind(p.id, p.title, p.body, JSON.stringify(p.channels), JSON.stringify(p.media_ids), p.scheduled_at, p.status, p.source, p.external_id || null, p.error || null, p.attempts || 0,
       p.reject_reason || null, p.approved_at || null, p.published_at || null, p.created_at, p.updated_at).run();
   return p;
 }
@@ -160,11 +463,23 @@ async function createPost(env, input, source = 'api') {
     : memory.posts.filter(x => x.created_at >= dayStart).length;
   if (todayCount >= cap) throw Object.assign(new Error('daily post cap reached (' + cap + ')'), { status: 429 });
   const channels = (Array.isArray(input.channels) ? input.channels : ['bluesky']).filter(c => CHANNELS.includes(c));
+  let mediaIds = [];
+  if (input.media_ids !== undefined) {
+    if (!Array.isArray(input.media_ids) || input.media_ids.some(x => typeof x !== 'string')) {
+      throw Object.assign(new Error('media_ids must be an array of media id strings (register via POST /api/media/url or upload via POST /api/media first)'), { status: 400 });
+    }
+    mediaIds = [...new Set(input.media_ids)];
+    if (mediaIds.length > 4) throw Object.assign(new Error('at most 4 images per post'), { status: 400 });
+    for (const mid of mediaIds) {
+      if (!(await getMediaMeta(env, mid))) throw Object.assign(new Error('unknown media id: ' + mid), { status: 400 });
+    }
+  }
   const p = {
     id: uid(),
     title: String(input.title || 'Untitled post').slice(0, 200),
     body: body.slice(0, 5000),
     channels: channels.length ? [...new Set(channels)] : ['bluesky'],
+    media_ids: mediaIds,
     scheduled_at: when,
     status: initialStatus(settings.approval_mode, body, input.source || source), attempts: 0,
     source: input.source || source,
@@ -172,8 +487,8 @@ async function createPost(env, input, source = 'api') {
     created_at: now(), updated_at: now()
   };
   await savePost(env, p);
-  await log(env, 'created', { source: p.source, title: p.title, scheduled_at: p.scheduled_at, status: p.status, channels: p.channels }, p.id);
-  return p;
+  await log(env, 'created', { source: p.source, title: p.title, scheduled_at: p.scheduled_at, status: p.status, channels: p.channels, media_ids: p.media_ids }, p.id);
+  return decoratePost(p);
 }
 async function reschedule(env, id, scheduled_at) {
   scheduled_at = validTime(scheduled_at);
@@ -212,10 +527,29 @@ async function publishBluesky(env, p) {
   });
   if (!login.ok) throw new Error('Bluesky login failed: ' + login.status);
   const session = await login.json();
+  const record = { $type: 'app.bsky.feed.post', text: Array.from(p.body).slice(0, 300).join(''), createdAt: now() };
+  const mediaIds = parseMediaIds(p.media_ids);
+  if (mediaIds.length) {
+    const images = [];
+    for (const mid of mediaIds) {
+      const meta = await getMediaMeta(env, mid);
+      if (!meta) throw new Error('MEDIA_NOT_FOUND: media ' + mid + ' metadata missing');
+      const { bytes, content_type } = await resolveMediaBytes(env, meta);
+      const up = await fetch('https://bsky.social/xrpc/com.atproto.repo.uploadBlob', {
+        method: 'POST',
+        headers: { 'content-type': content_type, authorization: 'Bearer ' + session.accessJwt },
+        body: bytes
+      });
+      if (!up.ok) throw new Error('Bluesky image upload failed: ' + up.status + ' ' + (await up.text()).slice(0, 200));
+      const blob = (await up.json()).blob;
+      images.push({ alt: meta.alt || p.title || '', image: blob });
+    }
+    record.embed = { $type: 'app.bsky.embed.images', images };
+  }
   const res = await fetch('https://bsky.social/xrpc/com.atproto.repo.createRecord', {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: 'Bearer ' + session.accessJwt },
-    body: JSON.stringify({ repo: session.did, collection: 'app.bsky.feed.post', record: { $type: 'app.bsky.feed.post', text: Array.from(p.body).slice(0, 300).join(''), createdAt: now() } })
+    body: JSON.stringify({ repo: session.did, collection: 'app.bsky.feed.post', record })
   });
   if (!res.ok) throw new Error('Bluesky publish failed: ' + res.status + ' ' + (await res.text()).slice(0, 200));
   return (await res.json()).uri;
@@ -252,7 +586,7 @@ async function publishDue(env) {
     p.updated_at = now();
     await savePost(env, p);
     await log(env, p.status === 'published' ? 'published' : p.status === 'failed' ? 'failed' : p.status === 'ready' ? 'ready_manual' : 'publish_retry',
-      { title: p.title, status: p.status, external_id: p.external_id, attempts: p.attempts, error: p.error ? { code: 'PUBLISH_ERROR', message: p.error } : null }, p.id);
+      { title: p.title, status: p.status, external_id: p.external_id, attempts: p.attempts, error: p.error ? { code: (/^(MEDIA_[A-Z_]+)/.exec(p.error) || [])[1] || 'PUBLISH_ERROR', message: p.error } : null }, p.id);
     out.push(p);
   }
   return out;
@@ -340,6 +674,7 @@ async function dailyReport(env) {
       id: p.id, title: p.title, status: p.status, channels: p.channels,
       scheduled_at: p.scheduled_at, published_at: p.published_at || null,
       external_id: p.external_id || null, external_url: externalUrl(env, p),
+      media_ids: parseMediaIds(p.media_ids), media_urls: parseMediaIds(p.media_ids).map(id => '/api/media/' + id),
       metrics: m ? { likes: m.likes, reposts: m.reposts, replies: m.replies, quotes: m.quotes, engagement: engagement(m), fetched_at: m.fetched_at } : null
     };
   };
@@ -391,7 +726,7 @@ async function dailyReport(env) {
 }
 
 const TOOLS = [
-  { name: 'create_post', description: 'Create and schedule a post for the personal agent hub', inputSchema: { type: 'object', properties: { title: { type: 'string' }, body: { type: 'string' }, channels: { type: 'array', items: { type: 'string' } }, scheduled_at: { type: 'string', description: 'ISO 8601 UTC' } }, required: ['body'] } },
+  { name: 'create_post', description: 'Create and schedule a post for the personal agent hub. For images, register an external image URL first via REST POST /api/media/url (preferred; Loopcast stores only the link) or upload via POST /api/media (KV fallback), then pass the returned ids as media_ids (max 4).', inputSchema: { type: 'object', properties: { title: { type: 'string' }, body: { type: 'string' }, channels: { type: 'array', items: { type: 'string' } }, scheduled_at: { type: 'string', description: 'ISO 8601 UTC' }, media_ids: { type: 'array', items: { type: 'string' }, description: 'Media ids from POST /api/media/url or POST /api/media, max 4' } }, required: ['body'] } },
   { name: 'list_queue', description: 'List scheduled and recent posts', inputSchema: { type: 'object', properties: {} } },
   { name: 'reschedule_post', description: 'Move a post to a new time', inputSchema: { type: 'object', properties: { id: { type: 'string' }, scheduled_at: { type: 'string' } }, required: ['id', 'scheduled_at'] } },
   { name: 'publish_due', description: 'Publish all due posts now (connected channels only)', inputSchema: { type: 'object', properties: {} } },
@@ -416,7 +751,7 @@ async function mcp(env, body) {
     else if (name === 'reschedule_post') result = await reschedule(env, args.id, args.scheduled_at);
     else if (name === 'publish_due') result = await publishDue(env);
     else if (name === 'get_logs') result = await listLogs(env);
-    else if (name === 'get_post_status') { const p = await getPost(env, args.id); result = p ? { id: p.id, status: p.status, scheduled_at: p.scheduled_at, external_id: p.external_id, error: p.error, reject_reason: p.reject_reason } : { error: 'not found' }; }
+    else if (name === 'get_post_status') { const p = await getPost(env, args.id); result = p ? { id: p.id, status: p.status, scheduled_at: p.scheduled_at, external_id: p.external_id, error: p.error, reject_reason: p.reject_reason, media_ids: p.media_ids, media_urls: p.media_urls } : { error: 'not found' }; }
     else if (name === 'get_receipt') result = (await postReceipt(env, args.id)) || { error: 'not found' };
     else if (name === 'get_daily_report') result = await dailyReport(env);
     else if (name === 'collect_metrics') result = await collectMetrics(env);
@@ -544,9 +879,23 @@ export default {
     const url = new URL(req.url);
     if (req.method === 'OPTIONS') return json({});
     if (url.pathname === '/') return new Response(HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
-    if (url.pathname === '/health') return json({ ok: true, storage: env.DB ? 'd1' : 'memory-demo', time: now() });
+    if (url.pathname === '/health') return json({ ok: true, storage: env.DB ? 'd1' : 'memory-demo', media_storage: env.MEDIA_KV ? 'kv+url' : 'url-only', time: now() });
+    const mediaFile = url.pathname.match(/^\/api\/media\/([^/]+)$/);
+    if (mediaFile && req.method === 'GET') {
+      // Public preview/platform fetch: unguessable uuid id, no key required.
+      try {
+        const fileRes = await serveMedia(env, mediaFile[1]);
+        return fileRes || json({ error: 'media not found' }, 404);
+      } catch (e) { return json({ error: String(e.message || e) }, e.status || 500); }
+    }
     if (!authorized(req, env)) return json({ error: 'unauthorized' }, 401);
     try {
+    if (url.pathname === '/api/media/url' && req.method === 'POST') return json(await registerUrlMedia(env, await req.json().catch(() => ({}))), 201);
+    if (url.pathname === '/api/media' && req.method === 'POST') return json(await uploadMedia(env, req), 201);
+    if (url.pathname === '/api/media' && req.method === 'GET') return json(await listMedia(env));
+    if (mediaFile && req.method === 'DELETE') {
+      return (await deleteMedia(env, mediaFile[1])) ? json({ ok: true }) : json({ error: 'media not found' }, 404);
+    }
     if (url.pathname === '/mcp' && req.method === 'POST') return mcp(env, await req.json().catch(() => ({})));
     if (url.pathname === '/api/posts' && req.method === 'GET') return json(await listPosts(env));
     if (url.pathname === '/api/posts' && req.method === 'POST') return json(await createPost(env, await req.json().catch(() => ({}))), 201);

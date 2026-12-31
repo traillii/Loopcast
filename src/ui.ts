@@ -29,13 +29,20 @@ button{cursor:pointer;font-weight:700}button:hover{border-color:#087f5b}
 .empty{color:#9aa79e;font-size:13px;margin-top:10px}
 .card{background:#e6fcf5;border:1px solid #96f2d7;border-radius:12px;padding:9px;margin-top:8px;cursor:grab}
 .card:active{cursor:grabbing}.card small{display:block;color:#087f5b;font-weight:800}
+.thumbs{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.thumbs img{width:64px;height:64px;object-fit:cover;border-radius:10px;border:1px solid #cfd8d1}
+.preview-imgs{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}
+.preview-imgs img{max-width:320px;max-height:320px;border-radius:14px;border:1px solid #cfd8d1}
+.media-item{display:flex;gap:10px;align-items:center;border:1px solid #e2e7e1;border-radius:14px;padding:10px;margin-top:10px}
+.media-item img{width:72px;height:72px;object-fit:cover;border-radius:10px}
+input[type=file]{width:100%;box-sizing:border-box}
 .card p{margin:5px 0;font-size:14px;line-height:1.45}
 .status{font-size:11px;font-weight:900;text-transform:uppercase}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .queue-item{border:1px solid #e2e7e1;border-radius:14px;padding:14px;margin-top:10px}
 .queue-item p{margin:6px 0;line-height:1.5}
 label{font-weight:700;font-size:14px;display:block;margin:12px 0 6px}
-input[type=text],input[type=password],input[type=number],input[type=datetime-local],textarea,select{width:100%;box-sizing:border-box}
+input[type=text],input[type=password],input[type=number],input[type=url],input[type=datetime-local],textarea,select{width:100%;box-sizing:border-box}
 textarea{min-height:90px}
 .checks{display:flex;gap:16px;flex-wrap:wrap}.checks label{display:flex;gap:6px;align-items:center;margin:0;font-weight:600}
 code{background:#eef2ef;padding:2px 6px;border-radius:6px;word-break:break-all}
@@ -111,10 +118,25 @@ code{background:#eef2ef;padding:2px 6px;border-radius:6px;word-break:break-all}
 <label><input type="checkbox" name="channel" value="threads"> Threads</label>
 <label><input type="checkbox" name="channel" value="x"> X</label>
 </div>
+<label for="postImageUrl">Image URL (preferred — your agent/host keeps the file, Loopcast stores only the link)</label>
+<div class="row">
+<input type="url" id="postImageUrl" placeholder="https://example.com/image.png" style="flex:1;min-width:220px">
+<button id="addImageUrlBtn" type="button">Add URL</button>
+</div>
+<div class="thumbs" id="urlPreview"></div>
+<label for="postImages">…or upload images (KV fallback, up to 4 total — jpeg/png/webp/gif; Bluesky limit 1MB each)</label>
+<input type="file" id="postImages" accept="image/jpeg,image/png,image/webp,image/gif" multiple>
+<div class="thumbs" id="selectedPreview"></div>
+<label for="postAlt">Alt text for images</label>
+<input type="text" id="postAlt" placeholder="Describe the image for accessibility (defaults to title)">
 <label for="postWhen">Scheduled at (your local time)</label>
 <input type="datetime-local" id="postWhen">
 <div class="bar"><button class="primary" id="createBtn">Create post</button></div>
-<p class="sub">Created from this console (source: ui). In review mode it schedules directly; in manual mode it waits in the approval queue.</p>
+<p class="sub">Created from this console (source: ui). In review mode it schedules directly; in manual mode it waits in the approval queue. URL images stay on your host (the link must remain alive until published); uploads go to KV storage. Either way you preview them in the approval queue before anything publishes.</p>
+</div>
+<div class="panel"><h2>Media library</h2>
+<p class="sub">Images your agent (or you) registered by URL or uploaded to KV. Tick up to 4 total to attach existing images to the post above.</p>
+<div id="mediaLibrary"><p class="empty">Connect with your API key to load media.</p></div>
 </div>
 </section>
 
@@ -153,13 +175,14 @@ code{background:#eef2ef;padding:2px 6px;border-radius:6px;word-break:break-all}
 <p>MCP endpoint: <code id="mcpEndpoint"></code> <button data-copy="mcpEndpoint">Copy</button></p>
 <p>REST create post: <code id="restEndpoint"></code> <button data-copy="restEndpoint">Copy</button></p>
 <p>Auth header: <code>x-api-key: YOUR_API_KEY</code></p>
-<p class="sub">MCP tools: create_post, list_queue, reschedule_post, publish_due, get_logs, get_post_status, get_receipt, get_daily_report, collect_metrics. Your agent submits content, you approve it here, Loopcast publishes at the scheduled time and your agent reads the receipt back.</p>
+<p class="sub">Images: register an external URL first (preferred): <code>POST /api/media/url</code> with <code>{"url":"https://…","alt":"…"}</code> — Loopcast stores only the link. Or upload to KV fallback: <code>POST /api/media</code> (multipart file, same key). Then create the post with <code>media_ids</code>. MCP tools: create_post, list_queue, reschedule_post, publish_due, get_logs, get_post_status, get_receipt, get_daily_report, collect_metrics. Your agent submits content, you approve it here, Loopcast publishes at the scheduled time and your agent reads the receipt back.</p>
 </div>
 </section>
 
 </main>
 <script>
 var posts=[];
+var addedUrlMedia=[];
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
 function $(id){return document.getElementById(id)}
 function key(){return sessionStorage.getItem('loopcast_key')||''}
@@ -193,6 +216,8 @@ function disconnect(){
  sessionStorage.removeItem('loopcast_key');posts=[];
  renderCalendar();renderApproval();renderStats();
  $('logs').textContent='Connect with your API key to load logs.';
+ $('mediaLibrary').innerHTML='<p class="empty">Connect with your API key to load media.</p>';
+ addedUrlMedia=[];$('urlPreview').innerHTML='';
  showLogin('');setMsg('Disconnected.');
 }
 async function loadAll(){
@@ -201,6 +226,7 @@ async function loadAll(){
  var logs=await (await api('/api/logs')).json();
  $('logs').innerHTML=logs.length?logs.map(function(l){return esc(new Date(l.created_at).toLocaleString())+' — <b>'+esc(l.action)+'</b> '+esc(l.detail)}).join('<br>'):'No actions yet.';
  await loadSettings();
+ await loadMedia();
  await loadReport();
 }
 function renderStats(){
@@ -211,6 +237,16 @@ function renderStats(){
  $('statFailed').textContent=n('failed');
 }
 function dayKey(d){return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')}
+function thumbsEl(p,big){
+ var urls=p.media_urls||(p.media_ids||[]).map(function(id){return '/api/media/'+id});
+ if(!urls.length)return null;
+ var wrap=document.createElement('div');wrap.className=big?'preview-imgs':'thumbs';
+ urls.forEach(function(u){
+  var img=document.createElement('img');img.src=u;img.alt=p.title||'post image';img.loading='lazy';
+  wrap.appendChild(img);
+ });
+ return wrap;
+}
 function cardEl(p){
  var c=document.createElement('div');c.className='card';c.draggable=true;
  c.addEventListener('dragstart',function(e){e.dataTransfer.setData('text/plain',p.id)});
@@ -218,7 +254,9 @@ function cardEl(p){
  head.textContent=new Date(p.scheduled_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+' · '+(p.channels||[]).join(', ');
  var title=document.createElement('p');title.textContent=p.title;
  var st=document.createElement('span');st.className='status';st.textContent=p.status+' · '+p.source;
- c.appendChild(head);c.appendChild(title);c.appendChild(st);
+ c.appendChild(head);c.appendChild(title);
+ var th=thumbsEl(p,false);if(th)c.appendChild(th);
+ c.appendChild(st);
  if(p.reject_reason){var rr=document.createElement('div');rr.style.cssText='font-size:12px;color:#c92a2a';rr.textContent=p.reject_reason;c.appendChild(rr)}
  if(p.status==='pending_approval'){
   var row=document.createElement('div');row.className='row';row.style.marginTop='6px';
@@ -275,7 +313,9 @@ function renderApproval(){
   var no=document.createElement('button');no.className='danger';no.textContent='Reject';
   no.addEventListener('click',function(){rejectPost(p.id,reason.value)});
   row.appendChild(reason);row.appendChild(ok);row.appendChild(no);
-  item.appendChild(head);item.appendChild(title);item.appendChild(body);item.appendChild(row);
+  item.appendChild(head);item.appendChild(title);item.appendChild(body);
+  var pv=thumbsEl(p,true);if(pv)item.appendChild(pv);
+  item.appendChild(row);
   list.appendChild(item);
  });
 }
@@ -329,6 +369,60 @@ async function collectMetricsNow(){
  }catch(e){$('reportMsg').textContent=String(e.message||e)}
 }
 
+async function loadMedia(){
+ var lib=$('mediaLibrary');
+ try{
+  var items=await (await api('/api/media')).json();
+  lib.innerHTML='';
+  if(!items.length){lib.innerHTML='<p class="empty">No images uploaded yet.</p>';return}
+  items.forEach(function(m){
+   var row=document.createElement('div');row.className='media-item';
+   var img=document.createElement('img');img.src=m.url;img.alt=m.alt||m.filename;img.loading='lazy';
+   var info=document.createElement('span');info.style.flex='1';
+   var sourceBadge=m.source==='url'?'URL':'KV';
+   info.innerHTML='<b>'+esc(m.filename)+'</b> <span class="badge">'+sourceBadge+'</span><br><span class="sub">'+esc(m.content_type)+' · '+(m.size?Math.round(m.size/1024)+' KB':'size unknown')
+    +(m.source==='url'&&m.external_url?' · '+esc(m.external_url):'')
+    +(m.bluesky_ready?'':' · <span style="color:#c92a2a">too large for Bluesky (1MB limit)</span>')+'</span>';
+   var pick=document.createElement('label');pick.style.margin='0';
+   var cb=document.createElement('input');cb.type='checkbox';cb.name='existingMedia';cb.value=m.id;
+   pick.appendChild(cb);pick.appendChild(document.createTextNode(' attach'));
+   var del=document.createElement('button');del.className='danger';del.textContent='Delete';
+   del.addEventListener('click',async function(){
+    try{await api('/api/media/'+m.id,{method:'DELETE'});setMsg('Media deleted.');await loadMedia()}
+    catch(e){setMsg(String(e.message||e))}
+   });
+   row.appendChild(img);row.appendChild(info);row.appendChild(pick);row.appendChild(del);
+   lib.appendChild(row);
+  });
+ }catch(e){
+  lib.innerHTML='<p class="empty">'+esc(String(e.message||e))+'</p>';
+ }
+}
+async function addImageUrl(){
+ var url=$('postImageUrl').value.trim();
+ if(!url){setMsg('Paste an https image URL first.');return}
+ try{
+  var m=await (await api('/api/media/url',{method:'POST',headers:{'content-type':'application/json'},
+   body:JSON.stringify({url:url,alt:$('postAlt').value.trim()})})).json();
+  addedUrlMedia.push(m);
+  var img=document.createElement('img');img.src=m.url;img.alt=m.alt||m.filename;
+  $('urlPreview').appendChild(img);
+  $('postImageUrl').value='';
+  setMsg('Image URL added ('+addedUrlMedia.length+' pending for this post). The link must stay alive until published.'
+   +((m.warnings&&m.warnings.length)?' '+m.warnings.join(' '):''));
+  await loadMedia();
+ }catch(e){setMsg(String(e.message||e))}
+}
+async function uploadMediaFiles(files,alt){
+ var ids=[];
+ for(var i=0;i<files.length;i++){
+  var fd=new FormData();fd.append('file',files[i]);if(alt)fd.append('alt',alt);
+  var m=await (await api('/api/media',{method:'POST',body:fd})).json();
+  if(m.warnings&&m.warnings.length)setMsg(m.warnings.join(' '));
+  ids.push(m.id);
+ }
+ return ids;
+}
 async function loadSettings(){
  var s=await (await api('/api/settings')).json();
  $('approvalMode').value=s.approval_mode;
@@ -383,13 +477,28 @@ $('demoBtn').addEventListener('click',async function(){
   setMsg('Demo post created — check the approval queue.');await loadAll();
  }catch(e){setMsg(String(e.message||e))}
 });
+$('postImages').addEventListener('change',function(){
+ var prev=$('selectedPreview');prev.innerHTML='';
+ Array.prototype.slice.call($('postImages').files).forEach(function(f){
+  var img=document.createElement('img');img.src=URL.createObjectURL(f);img.alt=f.name;prev.appendChild(img);
+ });
+});
+$('addImageUrlBtn').addEventListener('click',addImageUrl);
+$('postImageUrl').addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();addImageUrl()}});
 $('createBtn').addEventListener('click',async function(){
  var channels=Array.prototype.slice.call(document.querySelectorAll('input[name=channel]:checked')).map(function(c){return c.value});
  var when=$('postWhen').value?new Date($('postWhen').value).toISOString():undefined;
+ var files=Array.prototype.slice.call($('postImages').files);
+ var existing=Array.prototype.slice.call(document.querySelectorAll('input[name=existingMedia]:checked')).map(function(c){return c.value});
+ var urlIds=addedUrlMedia.map(function(m){return m.id});
+ if(files.length+existing.length+urlIds.length>4){setMsg('At most 4 images per post.');return}
  try{
+  var mediaIds=existing.concat(urlIds).concat(await uploadMediaFiles(files,$('postAlt').value.trim()));
   var p=await (await api('/api/posts',{method:'POST',headers:{'content-type':'application/json'},
-   body:JSON.stringify({title:$('postTitle').value,body:$('postBody').value,channels:channels,scheduled_at:when,source:'ui'})})).json();
-  setMsg('Post created ('+p.status+').');$('postTitle').value='';$('postBody').value='';
+   body:JSON.stringify({title:$('postTitle').value,body:$('postBody').value,channels:channels,scheduled_at:when,source:'ui',media_ids:mediaIds})})).json();
+  setMsg('Post created ('+p.status+')'+(mediaIds.length?' with '+mediaIds.length+' image(s).':'.'));
+  $('postTitle').value='';$('postBody').value='';$('postAlt').value='';$('postImages').value='';$('selectedPreview').innerHTML='';
+  addedUrlMedia=[];$('urlPreview').innerHTML='';$('postImageUrl').value='';
   await loadAll();switchTab(p.status==='pending_approval'?'approval':'calendar');
  }catch(e){setMsg(String(e.message||e))}
 });

@@ -1,6 +1,6 @@
 export interface CronEnv {
   DB: D1Database;
-  MEDIA_BUCKET?: R2Bucket;
+  MEDIA_KV?: KVNamespace;
   YOUTUBE_API_KEY?: string;
   YT_DAILY_QUOTA_LIMIT?: string;
   YT_UPLOAD_COST?: string;
