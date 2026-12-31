@@ -119,3 +119,9 @@ CREATE TABLE IF NOT EXISTS metrics_loopback (
 
 INSERT OR IGNORE INTO users (id, email, display_name, plan_tier, monthly_quota)
 VALUES ('user_derek', NULL, 'Derek', 'free', 10);
+
+-- Console settings (approval_mode, daily_post_cap); worker also creates lazily.
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
