@@ -125,3 +125,17 @@ CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- Engagement snapshots for published posts (data feedback loop); worker
+-- also creates lazily. See migrations/0003_metrics.sql.
+CREATE TABLE IF NOT EXISTS post_metrics (
+  id TEXT PRIMARY KEY,
+  post_id TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  likes INTEGER NOT NULL DEFAULT 0,
+  reposts INTEGER NOT NULL DEFAULT 0,
+  replies INTEGER NOT NULL DEFAULT 0,
+  quotes INTEGER NOT NULL DEFAULT 0,
+  fetched_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_post_metrics_post ON post_metrics(post_id, fetched_at);
