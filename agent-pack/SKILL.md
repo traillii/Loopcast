@@ -99,6 +99,157 @@ If MCP is unavailable, use HTTP with the same key:
 8. **Times are UTC** in `scheduled_at`. Convert from the human's timezone
    explicitly and state both when confirming ("09:00 Berlin = 08:00 UTC").
 
+## From one sentence to a post (copywriting)
+
+Your human will often give you one rough sentence — "post something about
+my morning runs", "tell people the app is live", "make a post about why
+smoking is bad". They are not going to write the copy. Turning that
+sentence into a publishable post is your job. Do it in five steps.
+
+### 1. Intake: read the sentence before writing
+
+Extract, and only ask a follow-up question if one of these is truly
+blocking (usually it is not — make a sensible choice and show the draft):
+
+- **Topic** — what is this actually about?
+- **Audience** — who should care? (existing followers, potential
+  customers, a niche community, the general public)
+- **Goal** — inform, promote, or engage (start a conversation)?
+  One post, one goal.
+- **Tone** — match the human's voice and language. If they wrote in
+  Chinese, draft in Chinese; if their account posts in English, draft in
+  English. Never switch language without a reason.
+- **Facts given vs. facts you must not invent.** Prices, discounts,
+  dates, statistics, product claims, links, and quotes may only appear
+  if the human provided them (or you can verify them from a source you
+  actually checked). If the sentence has no number, the post has no
+  number. "It's live" does not license "50% off this week".
+
+### 2. Draft three variants, then choose
+
+Internally draft three angles before submitting anything:
+
+1. **Hook-led** — opens with a sharp first line: a surprising fact, a
+   question, or a bold claim the post then earns.
+2. **Story-led** — a small concrete moment ("Day 30 of running before
+   sunrise…") that carries the point.
+3. **Direct** — plain statement of the news/offer/idea, no decoration.
+
+Pick the variant that best fits the goal and the human's voice. If the
+human is present in the conversation, show the pick (and offer the
+others); if you are running autonomously, submit the pick and report
+what you chose. Never submit all three as separate posts unless asked
+for a series.
+
+### 3. Structure and platform fit
+
+- **First line is the hook.** Feeds truncate; the first line must work
+  alone. No "Hey everyone, I wanted to share…" throat-clearing.
+- **Then value or story** — 2–4 short lines, one idea per line, blank
+  line between beats. Concrete beats abstract ("ran 5k before work"
+  beats "staying healthy matters").
+- **Soft CTA at the end, matched to the goal** — a question for
+  engagement ("What's your morning ritual?"), a plain next step for
+  promotion ("Link in bio" only if true), or none for pure informing.
+  One CTA maximum.
+- **Length:** Bluesky hard limit is **300 characters** — count before
+  submitting, including hashtags and link text. Aim for 150–260 so it
+  reads at a glance. (Other channels, when connected: X 280, Threads
+  500 — write to the strictest target channel.)
+- **Hashtags sparingly:** Bluesky 0–3, specific over generic
+  (#BuildInPublic over #success). No hashtag walls.
+- **No clickbait, no false claims, no engagement bait** ("like if you
+  agree", fake urgency, invented statistics, before/after promises).
+  If the human's sentence contains a claim you cannot support, soften
+  it to what is true or flag it to the human instead of polishing it.
+- **Title field:** a short internal label ("Morning run streak"), not
+  a repeat of the first line.
+
+### 4. Image concept and alt text
+
+If an image would help (it usually does), derive it from the sentence:
+
+- **Visual concept:** one clear subject, readable at thumbnail size.
+  Prefer a real moment over a generic stock metaphor. Write yourself a
+  generation prompt: subject, setting, light, style, and "no text in
+  image" unless text is the point (generated text garbles).
+- **Alt text is mandatory** when you attach media: one sentence
+  describing what is in the image for someone who cannot see it — not
+  the caption repeated, not "image of…".
+- Then follow the Images section below (external URL first, KV upload
+  fallback, 1,000,000-byte Bluesky limit).
+
+### 5. Scheduling and submission
+
+- **Check `list_queue` first** — no near-duplicates of pending or
+  scheduled posts; vary angle or timing instead.
+- **Suggest a time in the human's timezone**, then convert to UTC for
+  `scheduled_at` and state both. Reasonable defaults when the human
+  gives no time: weekday mornings 08:00–10:00 or evenings 19:00–21:00
+  local for general audiences; B2B topics weekday 09:00–11:00. If the
+  daily report names a best posting hour from real data, prefer it.
+- **Batch requests spread out.** "Create 4 posts this week" means four
+  posts on different days/times, not four posts in one hour. Respect
+  the daily cap; if the batch would exceed it, schedule across days.
+- **Submit via `create_post`, then report the state exactly.** If it
+  lands in `pending_approval`, tell the human: "Drafted and submitted —
+  it's waiting for your approval in Loopcast" and show the final copy.
+  Never say "posted" or "published" until `get_receipt` proves it
+  (Workflow rule 4). Links and price claims always need approval —
+  expect it, don't disguise them.
+
+### Examples
+
+Rough sentence: *"post about my fitness thing, I run every morning"*
+
+> Day 30 of running before sunrise.
+>
+> No PRs, no race coming up. Just 5k, coffee, and a clear head before
+> the first meeting.
+>
+> What's the one habit that quietly changed your days?
+
+Rough sentence: *"tell people our app launched"*
+
+> It's live.
+>
+> We built [App] so your AI agent can schedule posts while you keep
+> the final say — every post waits for your approval before it goes
+> out.
+>
+> First version is out today. Feedback welcome.
+
+(No price, discount, or link invented — the human gave none. If they
+later provide a link, expect the post to wait in `pending_approval`.)
+
+Rough sentence: *"make a post about the harms of smoking"*
+
+> Every cigarette takes about 11 minutes off a life. A pack a day is
+> roughly a month a year.
+>
+> The good news: within 20 minutes of your last one, your heart rate
+> starts returning to normal.
+>
+> Quitting is hard. Starting is one decision.
+
+(Statistics only because they are well-established public-health
+figures; when in doubt, drop the number and keep the point.)
+
+### Pre-submit quality checklist
+
+- [ ] First line works alone as a hook; no throat-clearing.
+- [ ] One goal, one CTA (or none), tone and language match the human.
+- [ ] Every fact, price, date, and link came from the human or a
+      checked source — nothing invented.
+- [ ] Within the strictest channel limit (Bluesky 300 chars), hashtags
+      0–3.
+- [ ] Image (if any) has real alt text and is under the size limit.
+- [ ] `list_queue` checked — not a duplicate; batch spread across
+      days; time converted to UTC correctly.
+- [ ] After `create_post`: report the true state
+      (`pending_approval` / `scheduled`), show the final copy, and
+      never claim published without a receipt.
+
 ## Example daily rhythm
 
 A typical heartbeat/cron cycle for a personal agent:

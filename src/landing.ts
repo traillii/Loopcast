@@ -443,6 +443,8 @@ footer .brand-name{color:#fff}
 <p>Bluesky is live, including image posts. Threads, X, Instagram, Facebook, TikTok and YouTube are in the queue and marked &ldquo;coming soon&rdquo; until each one truly publishes &mdash; we would rather label honestly than fake a logo wall.</p></details>
 <details><summary>Which AI agents work with Loopcast?</summary>
 <p>Any agent that can call an MCP server or a REST API &mdash; for example Claude Code, Cursor or OpenClaw. The skill pack in the console teaches your agent the create &rarr; approve &rarr; publish &rarr; report workflow.</p></details>
+<details><summary>I only have a rough idea &mdash; who writes the post?</summary>
+<p>Your agent does. The Loopcast skill teaches it to turn one sentence into publishable copy: hook first line, story or value, a soft call to action, platform-length fit, an image concept with alt text, and a suggested time. It drafts variants, submits the best one, and it still waits for your approval &mdash; and it never invents prices, claims or links you did not provide.</p></details>
 <details><summary>Can my agent post without asking me?</summary>
 <p>Only if you let it. In review mode every agent post waits for your approval; in auto mode plain posts can flow while links and prices still stop for review; in manual mode everything waits. Daily caps apply in every mode.</p></details>
 <details><summary>Where do my images and videos live?</summary>
