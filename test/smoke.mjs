@@ -289,10 +289,73 @@ assert(hugeOut && hugeOut.status === 'scheduled' && hugeOut.attempts === 1
   && hugeOut.error.includes('MEDIA_TOO_LARGE_FOR_BLUESKY'), 'huge external structured error: ' + JSON.stringify(hugeOut));
 globalThis.fetch = realFetch;
 
-// MCP tools/list (9), get_post_status, get_receipt, get_daily_report, notification 202
+// edit + delete scheduled posts (PATCH subset, approval re-check, published guards)
+const editMe = await call('/api/posts', { method: 'POST', headers: H, body: JSON.stringify({ title: 'draft', body: 'first version', channels: ['bluesky'], media_ids: [up1.body.id], scheduled_at: '2027-01-05T09:00:00.000Z', source: 'agent' }) }, mediaEnv);
+assert(editMe.body.status === 'pending_approval', 'edit target pending');
+const edited = await call('/api/posts/' + editMe.body.id, { method: 'PATCH', headers: H, body: JSON.stringify({ title: 'final title', body: 'second version', channels: ['bluesky', 'threads'], media_ids: [ext1.body.id], scheduled_at: '2027-01-06T10:30:00.000Z', source: 'ui' }) }, mediaEnv);
+assert(edited.status === 200 && edited.body.title === 'final title' && edited.body.body === 'second version'
+  && edited.body.channels.join() === 'bluesky,threads' && edited.body.media_ids.join() === ext1.body.id
+  && edited.body.media_urls[0] === ext1.body.url && edited.body.scheduled_at === '2027-01-06T10:30:00.000Z'
+  && edited.body.status === 'pending_approval', 'patch edits all fields: ' + JSON.stringify(edited.body));
+const editReceipt = await call('/api/posts/' + editMe.body.id + '/receipt', { headers: H }, mediaEnv);
+const editedEvent = editReceipt.body.events.find(e => e.action === 'edited');
+assert(editedEvent && editedEvent.detail.includes('"title"') && editedEvent.detail.includes('"media_ids"')
+  && editedEvent.detail.includes('"scheduled_at"'), 'edited event logs changed fields: ' + JSON.stringify(editReceipt.body.events));
+// edit validation
+assert((await call('/api/posts/' + editMe.body.id, { method: 'PATCH', headers: H, body: JSON.stringify({ channels: [] }) }, mediaEnv)).status === 400, 'edit empty channels 400');
+assert((await call('/api/posts/' + editMe.body.id, { method: 'PATCH', headers: H, body: JSON.stringify({ channels: ['evil'] }) }, mediaEnv)).status === 400, 'edit unknown-only channels 400');
+assert((await call('/api/posts/' + editMe.body.id, { method: 'PATCH', headers: H, body: JSON.stringify({ media_ids: ['nope'] }) }, mediaEnv)).status === 400, 'edit unknown media 400');
+assert((await call('/api/posts/' + editMe.body.id, { method: 'PATCH', headers: H, body: JSON.stringify({ media_ids: ['a', 'b', 'c', 'd', 'e'] }) }, mediaEnv)).status === 400, 'edit >4 media 400');
+assert((await call('/api/posts/' + editMe.body.id, { method: 'PATCH', headers: H, body: JSON.stringify({ body: '   ' }) }, mediaEnv)).status === 400, 'edit empty body 400');
+assert((await call('/api/posts/' + editMe.body.id, { method: 'PATCH', headers: H, body: JSON.stringify({}) }, mediaEnv)).status === 400, 'edit nothing 400');
+assert((await call('/api/posts/nope', { method: 'PATCH', headers: H, body: JSON.stringify({ title: 'x' }) }, mediaEnv)).status === 404, 'edit unknown post 404');
+// removing images via empty media_ids
+const noImg = await call('/api/posts/' + editMe.body.id, { method: 'PATCH', headers: H, body: JSON.stringify({ media_ids: [], source: 'ui' }) }, mediaEnv);
+assert(noImg.status === 200 && noImg.body.media_ids.length === 0 && noImg.body.media_urls.length === 0, 'edit removes images');
+// content edit of a scheduled post re-runs approval: agent edit -> pending, ui edit -> stays scheduled, sensitive ui edit -> pending
+const sched = await call('/api/posts', { method: 'POST', headers: H, body: JSON.stringify({ title: 'sched', body: 'approved copy', channels: ['bluesky'], scheduled_at: '2027-01-07T09:00:00.000Z', source: 'ui' }) });
+assert(sched.body.status === 'scheduled', 'ui post scheduled for edit test');
+const agentEdit = await call('/api/posts/' + sched.body.id, { method: 'PATCH', headers: H, body: JSON.stringify({ body: 'agent changed copy', source: 'agent' }) });
+assert(agentEdit.body.status === 'pending_approval', 'agent content edit returns to approval: ' + JSON.stringify(agentEdit.body));
+await call('/api/posts/' + sched.body.id + '/approve', { method: 'POST', headers: H });
+const uiEdit = await call('/api/posts/' + sched.body.id, { method: 'PATCH', headers: H, body: JSON.stringify({ body: 'human tweaked copy', source: 'ui' }) });
+assert(uiEdit.body.status === 'scheduled', 'ui content edit stays scheduled in review mode');
+const sensEdit = await call('/api/posts/' + sched.body.id, { method: 'PATCH', headers: H, body: JSON.stringify({ body: 'now with https://example.com link', source: 'ui' }) });
+assert(sensEdit.body.status === 'pending_approval', 'sensitive edit returns to approval');
+// time-only PATCH still logs rescheduled (drag path)
+const dragEdit = await call('/api/posts/' + sched.body.id, { method: 'PATCH', headers: H, body: JSON.stringify({ scheduled_at: '2027-01-08T09:00:00.000Z', source: 'ui' }) });
+assert(dragEdit.status === 200 && dragEdit.body.scheduled_at === '2027-01-08T09:00:00.000Z', 'time-only patch reschedules');
+const schedReceipt = await call('/api/posts/' + sched.body.id + '/receipt', { headers: H });
+assert(schedReceipt.body.events.some(e => e.action === 'rescheduled') && schedReceipt.body.events.some(e => e.action === 'edited'), 'receipt has edited + rescheduled');
+// published post: edit, reschedule and delete all 409, receipt kept
+assert((await call('/api/posts/' + pub.body.id, { method: 'PATCH', headers: H, body: JSON.stringify({ title: 'rewrite history' }) })).status === 409, 'edit published 409');
+assert((await call('/api/posts/' + pub.body.id, { method: 'PATCH', headers: H, body: JSON.stringify({ scheduled_at: '2027-01-09T09:00:00.000Z' }) })).status === 409, 'reschedule published 409');
+assert((await call('/api/posts/' + pub.body.id, { method: 'DELETE', headers: H })).status === 409, 'delete published 409');
+assert((await call('/api/posts/' + pub.body.id + '/receipt', { headers: H })).status === 200, 'published receipt kept after delete attempt');
+// delete unpublished: ok, then gone, second delete 404, deletion logged
+const delMe = await call('/api/posts', { method: 'POST', headers: H, body: JSON.stringify({ title: 'delete me', body: 'bye', source: 'ui' }) });
+const deleted = await call('/api/posts/' + delMe.body.id, { method: 'DELETE', headers: H });
+assert(deleted.status === 200 && deleted.body.ok === true, 'delete unpublished ok');
+assert((await call('/api/posts/' + delMe.body.id, { headers: H })).status === 404, 'deleted post gone');
+assert((await call('/api/posts/' + delMe.body.id, { method: 'DELETE', headers: H })).status === 404, 'delete unknown post 404');
+const logsAfterDelete = await call('/api/logs', { headers: H });
+assert(logsAfterDelete.body.some(l => l.action === 'deleted' && l.post_id === delMe.body.id), 'deleted event logged');
+
+// MCP tools/list (11), update_post, delete_post, get_post_status, get_receipt, get_daily_report, notification 202
 const tools = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
-assert(tools.body.result.tools.length === 9, 'mcp 9 tools');
+assert(tools.body.result.tools.length === 11, 'mcp 11 tools, got ' + tools.body.result.tools.length);
 assert(tools.body.result.tools.some(t => t.name === 'get_daily_report') && tools.body.result.tools.some(t => t.name === 'collect_metrics'), 'mcp report tools listed');
+assert(tools.body.result.tools.some(t => t.name === 'update_post') && tools.body.result.tools.some(t => t.name === 'delete_post'), 'mcp update/delete tools listed');
+assert(tools.body.result.tools.find(t => t.name === 'update_post').inputSchema.properties.media_ids, 'mcp update_post media_ids schema');
+const mcpEdit = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'update_post', arguments: { id: editMe.body.id, title: 'mcp edited', scheduled_at: '2027-01-10T09:00:00.000Z' } } }) }, mediaEnv);
+assert(mcpEdit.body.result.content[0].text.includes('"mcp edited"') && mcpEdit.body.result.content[0].text.includes('2027-01-10'), 'mcp update_post: ' + JSON.stringify(mcpEdit.body));
+const mcpEditPub = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'update_post', arguments: { id: pub.body.id, title: 'nope' } } }) });
+assert(mcpEditPub.status === 409, 'mcp update published 409, got ' + mcpEditPub.status);
+const mcpDel = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'delete_post', arguments: { id: editMe.body.id } } }) }, mediaEnv);
+assert(mcpDel.body.result.content[0].text.includes('"ok": true'), 'mcp delete_post: ' + JSON.stringify(mcpDel.body));
+assert((await call('/api/posts/' + editMe.body.id, { headers: H })).status === 404, 'mcp deleted post gone');
+const mcpDelPub = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'delete_post', arguments: { id: pub.body.id } } }) });
+assert(mcpDelPub.status === 409, 'mcp delete published 409, got ' + mcpDelPub.status);
 assert(tools.body.result.tools.find(t => t.name === 'create_post').inputSchema.properties.media_ids, 'mcp create_post media_ids schema');
 const st = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_post_status', arguments: { id } } }) });
 assert(st.body.result.content[0].text.includes('"scheduled"'), 'mcp get_post_status');
@@ -320,9 +383,13 @@ for (const marker of ['id="keyInput"', 'id="connectBtn"', 'id="disconnectBtn"', 
   'id="postImages"', 'accept="image/jpeg,image/png,image/webp,image/gif"', 'id="postAlt"', 'id="selectedPreview"',
   'id="mediaLibrary"', 'Media library', 'uploadMediaFiles', 'thumbsEl', 'preview-imgs', 'existingMedia', 'media_ids',
   'id="postImageUrl"', 'id="addImageUrlBtn"', 'Add URL', 'addImageUrl', 'addedUrlMedia', 'id="urlPreview"',
-  "/api/media/url", "m.source==='url'?'URL':'KV'"]) {
+  "/api/media/url", "m.source==='url'?'URL':'KV'",
+  'id="editModal"', 'id="editTitle"', 'id="editBody"', 'id="editWhen"', 'id="editMedia"',
+  'name="editChannel"', 'id="editSaveBtn"', 'id="editCancelBtn"', 'openEdit', 'saveEdit',
+  'deletePostUi', 'editDeleteRow', "confirm('Delete", "method:'DELETE'", "method:'PATCH'",
+  'update_post', 'delete_post', 'editable(p)']) {
   assert(html.includes(marker), 'ui marker missing: ' + marker);
 }
 assert(!html.includes("onclick=\"approvePost(\\'"), 'ui approve onclick quoting bug fixed');
 
-console.log('smoke ok: fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, metrics+report, layered media url+kv image publish, MCP x9, legacy guard, console UI');
+console.log('smoke ok: fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, metrics+report, layered media url+kv image publish, edit/delete + approval re-check + published guards, MCP x11, legacy guard, console UI');
