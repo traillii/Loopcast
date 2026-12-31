@@ -1,0 +1,1 @@
+{"mcpServers":{"loopcast":{"headers":{"x-api-key":"LOOPCAST_API_KEY"},"type":"http","url":"LOOPCAST_URL/mcp"}}}
