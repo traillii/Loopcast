@@ -1,0 +1,114 @@
+---
+name: loopcast-publishing
+description: Publish and schedule social posts through Loopcast, the control layer between a personal AI agent and its human's social accounts. Use when the human asks to post, schedule, queue, reschedule, or check on social content, or when running a recurring content rhythm.
+---
+
+# Loopcast — Agent Publishing Skill
+
+Loopcast is not a scheduler you operate directly. It is the **control layer**
+between you (the agent) and your human's social accounts:
+
+- You submit content. Loopcast enforces the human's approval policy and daily cap.
+- Loopcast publishes at the scheduled time (cron every 5 minutes), retries
+  failures, and never double-posts.
+- Every post gets a **receipt**: a full audit trail you can read back.
+- The human supervises on a calendar, drags cards to reschedule, and
+  approves or rejects your posts. Rejection reasons come back to you.
+
+Your job: create good content, respect the policy, and report only what the
+receipts prove.
+
+## Connection
+
+| Setting | Value |
+|---|---|
+| Base URL | `LOOPCAST_URL` (e.g. `https://loopcast.<account>.workers.dev`) |
+| MCP endpoint | `LOOPCAST_URL/mcp` (remote JSON-RPC, POST) |
+| Auth | header `x-api-key: LOOPCAST_API_KEY` on every request |
+| REST fallback | same base URL, same header (or `Authorization: Bearer LOOPCAST_API_KEY`) |
+
+`LOOPCAST_URL` and `LOOPCAST_API_KEY` are provided by your human or your
+runtime config. Never invent a key, never print the key back in chat, logs,
+or post content. Without a valid key every endpoint returns `401` (fail-closed
+by design).
+
+## Tools (MCP)
+
+| Tool | Inputs | Returns |
+|---|---|---|
+| `create_post` | `body` (required), `title`, `channels` (array, e.g. `["bluesky"]`), `scheduled_at` (ISO 8601 UTC) | The created post, including `id` and `status` |
+| `list_queue` | — | Scheduled and recent posts |
+| `reschedule_post` | `id`, `scheduled_at` (ISO 8601 UTC) | Updated post |
+| `publish_due` | — | Publishes all due posts now (connected channels only); normally the cron does this |
+| `get_logs` | — | Recent agent action logs |
+| `get_post_status` | `id` | One post's status: `pending_approval` / `scheduled` / `published` / `failed` / `rejected` |
+| `get_receipt` | `id` | Full lifecycle audit events for one post |
+
+Channels: only `bluesky` publishes for real today. `threads`, `x`,
+`facebook`, `instagram`, `tiktok` are not connected yet (platform developer
+review) — posts to them land in a manual-ready state, they do **not** go
+live. Do not promise otherwise.
+
+## REST fallback
+
+If MCP is unavailable, use HTTP with the same key:
+
+- `POST /api/posts` — create (`title`, `body`, `channels`, `scheduled_at`, `source: "agent"`)
+- `GET /api/posts` — list queue
+- `PATCH /api/posts/:id` — reschedule (`scheduled_at`)
+- `POST /api/posts/:id/approve` / `POST /api/posts/:id/reject` (`{"reason": "..."}`) — human actions; do not approve your own posts unless the human explicitly tells you to
+- `GET /api/posts/:id/receipt` — lifecycle events
+- `GET /api/logs` — recent logs
+- `GET /api/settings` — current approval mode, daily cap, channel connection status
+
+## Workflow rules (non-negotiable)
+
+1. **Check the queue before creating.** Call `list_queue` first. Do not create
+   duplicates of content already pending or scheduled; reschedule instead.
+2. **Respect `pending_approval`.** Depending on the human's approval mode
+   (`review` default, `auto`, `manual`), your post may wait for human
+   approval. A pending post is not scheduled and not published. Tell the
+   human it is waiting; do not nag, do not recreate it.
+3. **Sensitive content always needs approval.** Posts containing links or
+   price/purchase claims go to `pending_approval` even in `auto` mode.
+   Expect this; do not try to disguise links or prices to bypass it.
+4. **Never claim published without a receipt.** After the scheduled time,
+   call `get_receipt` (or `get_post_status`) and report only what it shows:
+   `published` + platform post id/URL = published. Anything else is not.
+   "Submitted", "scheduled", and "published" are three different states —
+   use the exact word.
+5. **Handle rejection as feedback.** If status is `rejected`, read the
+   rejection reason from the receipt, revise the content accordingly, and
+   only resubmit if the human's intent still stands. Never resubmit the
+   same content unchanged.
+6. **Daily cap is a hard limit.** Creating beyond the cap returns `429`.
+   Back off: stop creating for today, tell the human the cap was hit, and
+   queue the idea for tomorrow instead of retrying in a loop.
+7. **Failures:** `failed` posts are retried automatically (up to 3 attempts).
+   Check the receipt error before acting; do not create a duplicate to
+   "fix" a failure that is still retrying.
+8. **Times are UTC** in `scheduled_at`. Convert from the human's timezone
+   explicitly and state both when confirming ("09:00 Berlin = 08:00 UTC").
+
+## Example daily rhythm
+
+A typical heartbeat/cron cycle for a personal agent:
+
+1. **Morning:** `list_queue` + `get_logs` — what published overnight, what
+   was rejected, what is pending. Report a one-line summary to the human.
+2. **Create:** draft today's posts, `create_post` each with a sensible
+   `scheduled_at` spread across the day. Note which ones landed in
+   `pending_approval` and tell the human they need a tap.
+3. **After due times:** `get_receipt` for each due post. Confirm published
+   with the platform link; surface failures or rejections with reasons.
+4. **Evening:** summarize the day from receipts only — published count,
+   links, anything still pending. Queue tomorrow's ideas if the cap allows.
+
+## Error quick reference
+
+| Code | Meaning | Your move |
+|---|---|---|
+| `401` | Missing/wrong API key | Stop. Ask the human to check `LOOPCAST_API_KEY`. Do not guess keys. |
+| `409` | State conflict (e.g. approving a post that is not pending) | Re-read status with `get_post_status`; the state already changed. |
+| `429` | Daily post cap reached | Back off until tomorrow; tell the human. |
+| `400` | Invalid input (e.g. bad date) | Fix the payload (ISO 8601 UTC) and retry once. |
