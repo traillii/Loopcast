@@ -145,7 +145,17 @@ async function ensureSchema(env) {
     VALUES ('owner', NULL, 'Owner', 'free', 10, ?)`).bind(now()).run();
   schemaReady = true;
 }
-function publicUser(u) { return u ? { id: u.id, email: u.email || null, created_at: u.created_at || null } : null; }
+function publicUser(u) {
+  if (!u) return null;
+  // users.created_at is unix seconds (integer) in the legacy D1 schema and
+  // may come back as a numeric string from the fresh TEXT column; the
+  // in-memory store keeps ISO strings. Normalize to ISO for display.
+  let created = u.created_at ?? null;
+  if (typeof created === 'number' || (typeof created === 'string' && /^\d+$/.test(created))) {
+    created = new Date(Number(created) * 1000).toISOString();
+  }
+  return { id: u.id, email: u.email || null, created_at: created };
+}
 async function getUserById(env, id) {
   if (id === OWNER_ID && !env.DB) return { id: OWNER_ID, email: null, created_at: null };
   if (!env.DB) return memory.users.find(u => u.id === id) || null;
@@ -209,16 +219,25 @@ async function registerUser(env, input) {
   }
   if (password.length < 8) throw Object.assign(new Error('password must be at least 8 characters'), { status: 400 });
   if (await getUserByEmail(env, email)) throw Object.assign(new Error('email already registered'), { status: 409 });
-  const user = { id: uid(), email, password_hash: await hashPassword(password), created_at: now() };
+  const nowSec = Math.floor(Date.now() / 1000);
+  const user = { id: uid(), email, password_hash: await hashPassword(password), created_at: nowSec };
   if (!env.DB) memory.users.unshift(user);
   else {
     await ensureSchema(env);
     try {
-      await env.DB.prepare(`INSERT INTO users(id,email,display_name,plan_tier,monthly_quota,used_quota,topup_remaining,created_at,password_hash)
-        VALUES(?,?,NULL,'free',10,0,0,?,?)`).bind(user.id, email, user.created_at, user.password_hash).run();
+      // Satisfy both schemas: legacy D1 users has display_name NOT NULL,
+      // period_reset_at INTEGER NOT NULL (no default) and created_at
+      // INTEGER unix seconds; the fresh schema accepts the same values.
+      await env.DB.prepare(`INSERT INTO users(id,email,display_name,plan_tier,monthly_quota,used_quota,topup_remaining,period_reset_at,created_at,password_hash)
+        VALUES(?,?,?,'free',10,0,0,?,?,?)`)
+        .bind(user.id, email, email.split('@')[0], nowSec, nowSec, user.password_hash).run();
     } catch (e) {
-      if (/unique|constraint/i.test(String(e.message || e))) throw Object.assign(new Error('email already registered'), { status: 409 });
-      throw e;
+      const msg = String((e && e.message) || e);
+      if (/unique constraint failed:.*(users\.email|idx_users_email_unique)/i.test(msg)) {
+        throw Object.assign(new Error('email already registered'), { status: 409 });
+      }
+      console.error('register insert failed:', msg);
+      throw Object.assign(new Error('registration failed'), { status: 500 });
     }
   }
   const apiKey = await createApiKey(env, user.id, 'Default');
