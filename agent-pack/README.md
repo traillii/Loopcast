@@ -69,7 +69,11 @@ Generic HTTP MCP config — same shape everywhere:
 
 Then drop `SKILL.md` from this pack into your agent's skills/instructions so
 it knows the workflow rules (check queue first, respect approval, never
-claim published without a receipt).
+claim published without a receipt). The skill also teaches copywriting:
+give your agent one rough sentence ("post about my morning runs") and it
+drafts hook/story/direct variants, fits the platform limit, derives an
+image concept with alt text, suggests a time, and submits for your
+approval — without inventing prices, claims, or links you didn't provide.
 
 ## 3. REST fallback (curl)
 
