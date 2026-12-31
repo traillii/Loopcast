@@ -113,10 +113,187 @@ assert(Array.isArray(report.body.upcoming_next_24h) && Array.isArray(report.body
   && typeof report.body.summary === 'string' && report.body.summary.includes('published'), 'report shape');
 globalThis.fetch = realFetch;
 
+
+// layered media: external URL default + KV upload fallback (mock KV/fetch)
+const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+assert((await call('/api/media', { method: 'POST', headers: { 'content-type': 'image/png' }, body: pngBytes })).status === 401, 'media upload unauthorized without key');
+assert((await call('/api/media/url', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: 'https://images.example.com/chart.png' }) })).status === 401, 'url media unauthorized without key');
+const noKv = await call('/api/media', { method: 'POST', headers: { ...H, 'content-type': 'image/png' }, body: pngBytes });
+assert(noKv.status === 503 && noKv.body.error.includes('MEDIA_STORAGE_NOT_CONFIGURED') && noKv.body.error.includes('MEDIA_KV'), 'upload without KV binding 503: ' + JSON.stringify(noKv.body));
+assert((await call('/health')).body.media_storage === 'url-only', 'health reports url-only without KV');
+// SSRF guard: http, credentials, localhost, private/reserved IPs all blocked pre-fetch
+globalThis.fetch = async (url) => { throw new Error('fetch must not run for blocked url ' + url); };
+for (const bad of ['http://images.example.com/x.png', 'https://user:pass@images.example.com/x.png',
+  'https://localhost/x.png', 'https://127.0.0.1/x.png', 'https://10.0.0.5/x.png',
+  'https://192.168.1.9/x.png', 'https://169.254.169.254/latest/meta-data', 'https://[::1]/x.png', 'not-a-url']) {
+  const r = await call('/api/media/url', { method: 'POST', headers: H, body: JSON.stringify({ url: bad }) });
+  assert(r.status === 400 && /MEDIA_(INVALID_URL|URL_BLOCKED)/.test(r.body.error), 'blocked external url ' + bad + ': ' + JSON.stringify(r.body));
+}
+// external probe mock (HEAD): good png, deletable png, gone-at-publish, huge, html, redirect-to-private
+const probeFetch = async (url, init) => {
+  const u = String(url);
+  if (u === 'https://images.example.com/chart.png' || u === 'https://images.example.com/delete-me.png'
+    || u === 'https://images.example.com/gone.png') {
+    return new Response(null, { headers: { 'content-type': 'image/png', 'content-length': String(pngBytes.length) } });
+  }
+  if (u === 'https://images.example.com/huge.png') {
+    return new Response(null, { headers: { 'content-type': 'image/png', 'content-length': '1000001' } });
+  }
+  if (u === 'https://images.example.com/page.html') {
+    return new Response(null, { headers: { 'content-type': 'text/html', 'content-length': '123' } });
+  }
+  if (u === 'https://images.example.com/redir.png') {
+    return new Response(null, { status: 302, headers: { location: 'https://127.0.0.1/secret.png' } });
+  }
+  throw new Error('unexpected probe fetch ' + u + ' ' + (init && init.method));
+};
+globalThis.fetch = probeFetch;
+// register external URL media WITHOUT any KV binding (env has no MEDIA_KV)
+const ext1 = await call('/api/media/url', { method: 'POST', headers: H, body: JSON.stringify({ url: 'https://images.example.com/chart.png', alt: 'External chart' }) });
+assert(ext1.status === 201 && ext1.body.source === 'url' && ext1.body.external_url === 'https://images.example.com/chart.png'
+  && ext1.body.content_type === 'image/png' && ext1.body.size === pngBytes.length && ext1.body.filename === 'chart.png'
+  && ext1.body.alt === 'External chart' && ext1.body.url === '/api/media/' + ext1.body.id && ext1.body.bluesky_ready === true,
+  'register url media without KV: ' + JSON.stringify(ext1.body));
+// preview of URL media redirects to the host, still without KV
+const extPreview = await worker.fetch(new Request('http://localhost' + ext1.body.url), env, {});
+assert(extPreview.status === 302 && extPreview.headers.get('location') === 'https://images.example.com/chart.png', 'url media preview 302');
+// delete URL media without KV
+const extDel = await call('/api/media/url', { method: 'POST', headers: H, body: JSON.stringify({ url: 'https://images.example.com/delete-me.png' }) });
+assert(extDel.status === 201, 'register deletable url media');
+assert((await call('/api/media/' + extDel.body.id, { method: 'DELETE', headers: H })).status === 200, 'delete url media without KV');
+assert((await worker.fetch(new Request('http://localhost/api/media/' + extDel.body.id), env, {})).status === 404, 'deleted url media gone');
+// probe rejects non-image content-type and redirect hops into private hosts
+const htmlReg = await call('/api/media/url', { method: 'POST', headers: H, body: JSON.stringify({ url: 'https://images.example.com/page.html' }) });
+assert(htmlReg.status === 400 && htmlReg.body.error.includes('MEDIA_FETCH_FAILED'), 'non-image url rejected: ' + JSON.stringify(htmlReg.body));
+const redirReg = await call('/api/media/url', { method: 'POST', headers: H, body: JSON.stringify({ url: 'https://images.example.com/redir.png' }) });
+assert(redirReg.status === 400 && redirReg.body.error.includes('MEDIA_URL_BLOCKED'), 'redirect to private blocked: ' + JSON.stringify(redirReg.body));
+globalThis.fetch = realFetch;
+// KV fallback upload (mock KV with metadata)
+const kvstore = new Map();
+const mockKV = {
+  async put(k, v, opts) { kvstore.set(k, { bytes: new Uint8Array(v), metadata: opts && opts.metadata }); },
+  async get(k, type) {
+    const o = kvstore.get(k); if (!o) return null;
+    return type === 'arrayBuffer' ? o.bytes.buffer.slice(o.bytes.byteOffset, o.bytes.byteOffset + o.bytes.byteLength) : o.bytes;
+  },
+  async getWithMetadata(k, opts) {
+    const o = kvstore.get(k); if (!o) return { value: null, metadata: null };
+    return { value: o.bytes.buffer.slice(o.bytes.byteOffset, o.bytes.byteOffset + o.bytes.byteLength), metadata: o.metadata };
+  },
+  async delete(k) { kvstore.delete(k); }
+};
+const mediaEnv = { API_KEY: 'test-key', MEDIA_KV: mockKV, BLUESKY_HANDLE: 'ma.bsky.social', BLUESKY_APP_PASSWORD: 'app-pw' };
+assert((await call('/health', {}, mediaEnv)).body.media_storage === 'kv+url', 'health reports kv+url with KV');
+// multipart upload with alt text
+const fd = new FormData();
+fd.append('file', new File([pngBytes], 'chart.png', { type: 'image/png' }));
+fd.append('alt', 'A tiny test chart');
+const up1 = await call('/api/media', { method: 'POST', headers: { 'x-api-key': 'test-key' }, body: fd }, mediaEnv);
+assert(up1.status === 201 && up1.body.id && up1.body.url === '/api/media/' + up1.body.id
+  && up1.body.source === 'kv' && up1.body.external_url === null
+  && up1.body.content_type === 'image/png' && up1.body.size === pngBytes.length
+  && up1.body.alt === 'A tiny test chart' && up1.body.warnings.length === 0 && up1.body.bluesky_ready === true,
+  'multipart kv upload: ' + JSON.stringify(up1.body));
+assert(kvstore.get('media/' + up1.body.id).metadata.content_type === 'image/png', 'kv metadata content_type stored');
+// raw body upload
+const up2 = await call('/api/media', { method: 'POST', headers: { ...H, 'content-type': 'image/jpeg', 'x-filename': 'photo.jpg' }, body: new Uint8Array([255, 216, 255, 1]) }, mediaEnv);
+assert(up2.status === 201 && up2.body.filename === 'photo.jpg' && up2.body.source === 'kv', 'raw kv upload');
+// type + size rejection
+assert((await call('/api/media', { method: 'POST', headers: { ...H, 'content-type': 'text/plain' }, body: 'hello' }, mediaEnv)).status === 415, 'bad type 415');
+assert((await call('/api/media', { method: 'POST', headers: { ...H, 'content-type': 'image/png' }, body: new Uint8Array(10 * 1024 * 1024 + 1) }, mediaEnv)).status === 413, 'over 10MB 413');
+// over Bluesky 1MB: stored with warning, not bluesky_ready
+const big = await call('/api/media', { method: 'POST', headers: { ...H, 'content-type': 'image/png', 'x-filename': 'big.png' }, body: new Uint8Array(1000001) }, mediaEnv);
+assert(big.status === 201 && big.body.bluesky_ready === false
+  && big.body.warnings[0].includes('MEDIA_TOO_LARGE_FOR_BLUESKY'), 'big image warning');
+// public preview GET (no key), unknown 404, list with sources, delete
+const preview = await worker.fetch(new Request('http://localhost' + up1.body.url), mediaEnv, {});
+assert(preview.status === 200 && preview.headers.get('content-type') === 'image/png'
+  && new Uint8Array(await preview.arrayBuffer()).length === pngBytes.length, 'public kv media preview');
+// stored media without KV binding: serve + delete are 503, metadata survives
+assert((await worker.fetch(new Request('http://localhost' + up1.body.url), env, {})).status === 503, 'serve kv media without KV 503');
+assert((await call('/api/media/' + up1.body.id, { method: 'DELETE', headers: H })).status === 503, 'delete kv media without KV 503');
+assert((await worker.fetch(new Request('http://localhost/api/media/nope'), mediaEnv, {})).status === 404, 'unknown media 404');
+const mediaList = await call('/api/media', { headers: H }, mediaEnv);
+assert(mediaList.status === 200 && mediaList.body.length === 4 && mediaList.body.every(m => m.url && m.source)
+  && mediaList.body.some(m => m.source === 'url') && mediaList.body.some(m => m.source === 'kv'), 'media list with sources: ' + JSON.stringify(mediaList.body.map(m => m.source)));
+assert((await call('/api/media/' + up2.body.id, { method: 'DELETE', headers: H }, mediaEnv)).status === 200, 'kv media delete');
+assert(!kvstore.has('media/' + up2.body.id), 'kv key removed on delete');
+assert((await worker.fetch(new Request('http://localhost/api/media/' + up2.body.id), mediaEnv, {})).status === 404, 'deleted kv media gone');
+assert((await call('/api/media/' + up2.body.id, { method: 'DELETE', headers: H }, mediaEnv)).status === 404, 'delete unknown media 404');
+// create post validation: unknown id, too many
+assert((await call('/api/posts', { method: 'POST', headers: H, body: JSON.stringify({ body: 'x', media_ids: ['nope'] }) }, mediaEnv)).status === 400, 'unknown media id 400');
+assert((await call('/api/posts', { method: 'POST', headers: H, body: JSON.stringify({ body: 'x', media_ids: ['a','b','c','d','e'] }) }, mediaEnv)).status === 400, 'more than 4 images 400');
+// publish KV image: uploadBlob + embed asserted
+let blobUploads = [], lastRecord = null;
+const bskyFetch = (external) => async (url, init) => {
+  const u = String(url);
+  if (external && u.startsWith('https://images.example.com/')) return external(u, init);
+  if (u.includes('createSession')) return Response.json({ accessJwt: 'jwt', did: 'did:plc:test' });
+  if (u.includes('uploadBlob')) {
+    blobUploads.push({ contentType: init.headers['content-type'], size: new Uint8Array(init.body).length });
+    return Response.json({ blob: { $type: 'blob', ref: { $link: 'bafytest' }, mimeType: init.headers['content-type'], size: new Uint8Array(init.body).length } });
+  }
+  if (u.includes('createRecord')) { lastRecord = JSON.parse(init.body).record; return Response.json({ uri: 'at://did:plc:test/app.bsky.feed.post/img123' }); }
+  throw new Error('unexpected fetch ' + u);
+};
+globalThis.fetch = bskyFetch(null);
+const imgPost = await call('/api/posts', { method: 'POST', headers: H, body: JSON.stringify({ title: 'chart post', body: 'with image', channels: ['bluesky'], media_ids: [up1.body.id], scheduled_at: new Date(Date.now() - 60e3).toISOString(), source: 'ui' }) }, mediaEnv);
+assert(imgPost.status === 201 && imgPost.body.media_ids.join() === up1.body.id
+  && imgPost.body.media_urls[0] === up1.body.url, 'create post with media_ids + urls');
+const imgDue = await call('/api/publish-due', { method: 'POST', headers: H }, mediaEnv);
+const imgPub = imgDue.body.find(x => x.id === imgPost.body.id);
+assert(imgPub && imgPub.status === 'published' && imgPub.external_id.endsWith('/img123'), 'kv image post published');
+assert(blobUploads.length === 1 && blobUploads[0].contentType === 'image/png' && blobUploads[0].size === pngBytes.length, 'uploadBlob called with kv image bytes');
+assert(lastRecord && lastRecord.embed && lastRecord.embed.$type === 'app.bsky.embed.images'
+  && lastRecord.embed.images.length === 1 && lastRecord.embed.images[0].alt === 'A tiny test chart'
+  && lastRecord.embed.images[0].image.ref.$link === 'bafytest', 'embed images with alt + blob: ' + JSON.stringify(lastRecord));
+const imgReceipt = await call('/api/posts/' + imgPost.body.id + '/receipt', { headers: H }, mediaEnv);
+assert(imgReceipt.body.post.media_ids.join() === up1.body.id && imgReceipt.body.post.media_urls[0] === up1.body.url, 'receipt includes media');
+// publish external URL image WITHOUT KV: bytes fetched at publish time
+blobUploads = []; lastRecord = null;
+globalThis.fetch = bskyFetch(async (u) => {
+  assert(u === 'https://images.example.com/chart.png', 'publish fetches external url');
+  return new Response(pngBytes, { headers: { 'content-type': 'image/png', 'content-length': String(pngBytes.length) } });
+});
+const extEnv = { API_KEY: 'test-key', BLUESKY_HANDLE: 'ma.bsky.social', BLUESKY_APP_PASSWORD: 'app-pw' }; // no MEDIA_KV
+const extPost = await call('/api/posts', { method: 'POST', headers: H, body: JSON.stringify({ title: 'external chart', body: 'with external image', channels: ['bluesky'], media_ids: [ext1.body.id], scheduled_at: new Date(Date.now() - 60e3).toISOString(), source: 'ui' }) }, extEnv);
+assert(extPost.status === 201, 'create post with url media, no KV');
+const extDue = await call('/api/publish-due', { method: 'POST', headers: H }, extEnv);
+const extPub = extDue.body.find(x => x.id === extPost.body.id);
+assert(extPub && extPub.status === 'published', 'external image post published without KV: ' + JSON.stringify(extPub));
+assert(blobUploads.length === 1 && blobUploads[0].size === pngBytes.length
+  && lastRecord.embed.images[0].alt === 'External chart', 'external bytes uploaded with alt');
+// oversize KV image: structured failure, retry scheduled
+globalThis.fetch = bskyFetch(null);
+const bigPost = await call('/api/posts', { method: 'POST', headers: H, body: JSON.stringify({ title: 'big image', body: 'too big', channels: ['bluesky'], media_ids: [big.body.id], scheduled_at: new Date(Date.now() - 60e3).toISOString(), source: 'ui' }) }, mediaEnv);
+const bigDue = await call('/api/publish-due', { method: 'POST', headers: H }, mediaEnv);
+const bigOut = bigDue.body.find(x => x.id === bigPost.body.id);
+assert(bigOut && bigOut.status === 'scheduled' && bigOut.attempts === 1
+  && bigOut.error.includes('MEDIA_TOO_LARGE_FOR_BLUESKY'), 'oversize publish structured error: ' + JSON.stringify(bigOut));
+const bigReceipt = await call('/api/posts/' + bigPost.body.id + '/receipt', { headers: H }, mediaEnv);
+assert(bigReceipt.body.events.some(e => e.detail.includes('MEDIA_TOO_LARGE_FOR_BLUESKY')), 'receipt logs structured media error');
+// external failures at publish: dead link -> MEDIA_FETCH_FAILED, huge -> MEDIA_TOO_LARGE_FOR_BLUESKY
+globalThis.fetch = probeFetch;
+const extGone = await call('/api/media/url', { method: 'POST', headers: H, body: JSON.stringify({ url: 'https://images.example.com/gone.png' }) }, extEnv);
+const extHuge = await call('/api/media/url', { method: 'POST', headers: H, body: JSON.stringify({ url: 'https://images.example.com/huge.png' }) }, extEnv);
+assert(extGone.status === 201 && extHuge.status === 201 && extHuge.body.bluesky_ready === false, 'register gone+huge url media');
+const gonePost = await call('/api/posts', { method: 'POST', headers: H, body: JSON.stringify({ title: 'gone image', body: 'dead link', channels: ['bluesky'], media_ids: [extGone.body.id], scheduled_at: new Date(Date.now() - 60e3).toISOString(), source: 'ui' }) }, extEnv);
+const hugePost = await call('/api/posts', { method: 'POST', headers: H, body: JSON.stringify({ title: 'huge external', body: 'too big external', channels: ['bluesky'], media_ids: [extHuge.body.id], scheduled_at: new Date(Date.now() - 60e3).toISOString(), source: 'ui' }) }, extEnv);
+globalThis.fetch = bskyFetch(async (u) => new Response('not found', { status: 404, headers: { 'content-type': 'text/plain' } }));
+const failDue = await call('/api/publish-due', { method: 'POST', headers: H }, extEnv);
+const goneOut = failDue.body.find(x => x.id === gonePost.body.id);
+const hugeOut = failDue.body.find(x => x.id === hugePost.body.id);
+assert(goneOut && goneOut.status === 'scheduled' && goneOut.attempts === 1
+  && goneOut.error.includes('MEDIA_FETCH_FAILED'), 'dead external link structured error: ' + JSON.stringify(goneOut));
+assert(hugeOut && hugeOut.status === 'scheduled' && hugeOut.attempts === 1
+  && hugeOut.error.includes('MEDIA_TOO_LARGE_FOR_BLUESKY'), 'huge external structured error: ' + JSON.stringify(hugeOut));
+globalThis.fetch = realFetch;
+
 // MCP tools/list (9), get_post_status, get_receipt, get_daily_report, notification 202
 const tools = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
 assert(tools.body.result.tools.length === 9, 'mcp 9 tools');
 assert(tools.body.result.tools.some(t => t.name === 'get_daily_report') && tools.body.result.tools.some(t => t.name === 'collect_metrics'), 'mcp report tools listed');
+assert(tools.body.result.tools.find(t => t.name === 'create_post').inputSchema.properties.media_ids, 'mcp create_post media_ids schema');
 const st = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_post_status', arguments: { id } } }) });
 assert(st.body.result.content[0].text.includes('"scheduled"'), 'mcp get_post_status');
 const rc = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_receipt', arguments: { id } } }) });
@@ -139,9 +316,13 @@ for (const marker of ['id="keyInput"', 'id="connectBtn"', 'id="disconnectBtn"', 
   'Daily report', 'id="collectBtn"', 'Collect metrics now', 'id="reportBody"', 'id="reportSummary"', 'loadReport', 'collectMetricsNow',
   'Approval queue', 'id="approvalList"', 'Create post', 'id="postTitle"', 'id="postBody"', 'value="bluesky"', 'value="threads"', 'value="x"',
   'id="postWhen"', 'Settings', 'id="approvalMode"', 'id="dailyCap"', 'id="saveSettingsBtn"', 'id="platformList"',
-  'Connect your agent', 'id="mcpEndpoint"', 'data-copy', 'esc(p.title)', 'approvePost', 'rejectPost', 'addEventListener']) {
+  'Connect your agent', 'id="mcpEndpoint"', 'data-copy', 'esc(p.title)', 'approvePost', 'rejectPost', 'addEventListener',
+  'id="postImages"', 'accept="image/jpeg,image/png,image/webp,image/gif"', 'id="postAlt"', 'id="selectedPreview"',
+  'id="mediaLibrary"', 'Media library', 'uploadMediaFiles', 'thumbsEl', 'preview-imgs', 'existingMedia', 'media_ids',
+  'id="postImageUrl"', 'id="addImageUrlBtn"', 'Add URL', 'addImageUrl', 'addedUrlMedia', 'id="urlPreview"',
+  "/api/media/url", "m.source==='url'?'URL':'KV'"]) {
   assert(html.includes(marker), 'ui marker missing: ' + marker);
 }
 assert(!html.includes("onclick=\"approvePost(\\'"), 'ui approve onclick quoting bug fixed');
 
-console.log('smoke ok: fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, metrics+report, MCP x9, legacy guard, console UI');
+console.log('smoke ok: fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, metrics+report, layered media url+kv image publish, MCP x9, legacy guard, console UI');
