@@ -356,7 +356,7 @@ footer .brand-name{color:#fff}
 <div class="steps">
 <article class="step"><span class="step-num">1</span>
 <h3>Connect your agent</h3>
-<p>Open the console, copy your MCP endpoint and API key, and paste one config block into your agent. A ready-made skill pack teaches it the workflow.</p></article>
+<p>Register in the console to get your own API key (shown once), connect Bluesky with an app password, then paste one MCP config block into your agent. A ready-made skill pack teaches it the workflow.</p></article>
 <article class="step"><span class="step-num">2</span>
 <h3>Your agent creates &amp; schedules</h3>
 <p>&ldquo;Make a post about the harms of smoking with an image, tomorrow 9am.&rdquo; Your agent writes it, generates the media, and queues it in Loopcast.</p></article>
@@ -391,7 +391,7 @@ footer .brand-name{color:#fff}
 <section class="block" id="pricing">
 <p class="kicker">Pricing</p>
 <h2>Early-access pricing</h2>
-<p class="section-sub">Loopcast is in early access. Plans below are the founding prices we are testing &mdash; no checkout yet, and nothing to pay today.</p>
+<p class="section-sub">Registration is open for early access &mdash; create a free account and get your API key today. Plans below are the founding prices we are testing; no checkout yet, and nothing to pay today.</p>
 <div class="pricing">
 <article class="plan">
 <h3>Free</h3>
@@ -449,8 +449,10 @@ footer .brand-name{color:#fff}
 <p>Wherever you want. By default your agent hosts generated media and Loopcast stores only the link, validating it again at publish time. Direct upload is available as a fallback, and you always preview media before approving.</p></details>
 <details><summary>What does my agent learn from?</summary>
 <p>Each morning Loopcast collects engagement on published posts and builds a daily report &mdash; totals, top post, upcoming queue, failures and suggestions. Your agent reads it through MCP and adjusts the next batch.</p></details>
+<details><summary>How do I get an API key?</summary>
+<p>Open the console and register with email and password. Your first API key is shown once &mdash; copy it into your agent config. You can create more keys, or revoke any key, from Connect agent in the console.</p></details>
 <details><summary>Is Loopcast free right now?</summary>
-<p>Yes &mdash; early access is free and there is no checkout. The Pro and Team prices above are founding prices we are testing for when paid plans launch.</p></details>
+<p>Yes &mdash; registration for early access is free and there is no checkout. The Pro and Team prices above are founding prices we are testing for when paid plans launch.</p></details>
 </div>
 </section>
 </main>

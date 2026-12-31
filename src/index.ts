@@ -17,17 +17,335 @@ export interface Env {
   DAILY_POST_CAP?: string;
   BLUESKY_HANDLE?: string;
   BLUESKY_APP_PASSWORD?: string;
+  SESSION_SECRET?: string;
+  ENCRYPTION_KEY?: string;
   YOUTUBE_API_KEY?: string;
   YT_DAILY_QUOTA_LIMIT?: string;
   YT_UPLOAD_COST?: string;
 }
 
-const memory = { posts: [], logs: [], settings: {}, metrics: [], media: [] };
+const memory = { posts: [], logs: [], settings: {}, metrics: [], media: [], users: [], apiKeys: [], sessions: [], channels: [] };
+const OWNER_ID = 'owner';
 const uid = () => crypto.randomUUID();
 const now = () => new Date().toISOString();
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-headers': 'content-type,authorization,x-api-key', 'access-control-allow-methods': 'GET,POST,PATCH,DELETE,OPTIONS' }
 });
+
+// ---- Multi-user accounts, API keys, sessions, channel connections ----
+// Legacy env API_KEY resolves to the synthetic owner user so pre-multi-user
+// data (backfilled user_id='owner') and Ma's console/agent keep working.
+function b64url(bytes) {
+  let bin = ''; for (const b of new Uint8Array(bytes)) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function unb64url(str) {
+  const pad = '='.repeat((4 - str.length % 4) % 4);
+  const bin = atob(str.replace(/-/g, '+').replace(/_/g, '/') + pad);
+  return Uint8Array.from(bin, c => c.charCodeAt(0));
+}
+const randomToken = (n = 32) => b64url(crypto.getRandomValues(new Uint8Array(n)));
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+function timingSafeEqual(a, b) {
+  a = String(a || ''); b = String(b || '');
+  if (a.length !== b.length) return false;
+  let diff = 0; for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+async function hashPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' }, key, 256);
+  return 'pbkdf2$100000$' + b64url(salt) + '$' + b64url(bits);
+}
+async function verifyPassword(password, stored) {
+  const parts = String(stored || '').split('$');
+  if (parts.length !== 4 || parts[0] !== 'pbkdf2') return false;
+  const iterations = parseInt(parts[1], 10);
+  if (!Number.isFinite(iterations) || iterations < 1 || iterations > 1000000) return false;
+  try {
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: unb64url(parts[2]), iterations, hash: 'SHA-256' }, key, 256);
+    return timingSafeEqual(b64url(bits), parts[3]);
+  } catch (e) { return false; }
+}
+function encryptionSecret(env) { return env.ENCRYPTION_KEY || env.SESSION_SECRET || env.API_KEY || ''; }
+async function aesKey(env) {
+  const secret = encryptionSecret(env);
+  if (!secret) throw Object.assign(new Error('ENCRYPTION_NOT_CONFIGURED: set ENCRYPTION_KEY secret before connecting channel credentials'), { status: 503 });
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('loopcast-channel-v1:' + secret));
+  return crypto.subtle.importKey('raw', digest, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+async function encryptSecret(env, plaintext) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await aesKey(env), new TextEncoder().encode(plaintext));
+  return 'v1.' + b64url(iv) + '.' + b64url(cipher);
+}
+async function decryptSecret(env, stored) {
+  const parts = String(stored || '').split('.');
+  if (parts.length !== 3 || parts[0] !== 'v1') throw new Error('stored channel credential is unreadable');
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64url(parts[1]) }, await aesKey(env), unb64url(parts[2]));
+  return new TextDecoder().decode(plain);
+}
+
+let schemaReady = false;
+async function ensureSchema(env) {
+  if (!env.DB || schemaReady) return;
+  const stmts = [
+    `CREATE TABLE IF NOT EXISTS posts (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
+      channels TEXT NOT NULL DEFAULT '[]', media_ids TEXT NOT NULL DEFAULT '[]', scheduled_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending_approval', source TEXT NOT NULL DEFAULT 'api', external_id TEXT,
+      error TEXT, attempts INTEGER NOT NULL DEFAULT 0, reject_reason TEXT, approved_at TEXT, published_at TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT 'owner')`,
+    `CREATE TABLE IF NOT EXISTS agent_logs (id TEXT PRIMARY KEY, post_id TEXT, action TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT 'owner')`,
+    `CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, filename TEXT NOT NULL, content_type TEXT NOT NULL,
+      size INTEGER NOT NULL, alt TEXT, created_at TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'kv', external_url TEXT,
+      user_id TEXT NOT NULL DEFAULT 'owner')`,
+    `CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS post_metrics (id TEXT PRIMARY KEY, post_id TEXT NOT NULL, platform TEXT NOT NULL,
+      likes INTEGER NOT NULL DEFAULT 0, reposts INTEGER NOT NULL DEFAULT 0, replies INTEGER NOT NULL DEFAULT 0,
+      quotes INTEGER NOT NULL DEFAULT 0, fetched_at TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT, display_name TEXT,
+      plan_tier TEXT NOT NULL DEFAULT 'free', monthly_quota INTEGER NOT NULL DEFAULT 10,
+      used_quota INTEGER NOT NULL DEFAULT 0, topup_remaining INTEGER NOT NULL DEFAULT 0,
+      period_reset_at INTEGER, created_at TEXT, updated_at INTEGER, password_hash TEXT)`,
+    `CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,
+      prefix TEXT NOT NULL, name TEXT, created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT)`,
+    `CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT)`,
+    `CREATE TABLE IF NOT EXISTS channel_connections (user_id TEXT NOT NULL, platform TEXT NOT NULL,
+      handle TEXT NOT NULL, secret_encrypted TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT,
+      PRIMARY KEY (user_id, platform))`,
+  ];
+  for (const sql of stmts) await env.DB.prepare(sql).run();
+  // Columns on pre-existing tables (guarded; duplicate-column = already applied).
+  for (const sql of [
+    "ALTER TABLE posts ADD COLUMN media_ids TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE posts ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner'",
+    "ALTER TABLE media ADD COLUMN source TEXT NOT NULL DEFAULT 'kv'",
+    'ALTER TABLE media ADD COLUMN external_url TEXT',
+    "ALTER TABLE media ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner'",
+    "ALTER TABLE agent_logs ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner'",
+    'ALTER TABLE users ADD COLUMN password_hash TEXT',
+  ]) { try { await env.DB.prepare(sql).run(); } catch (e) { /* already there */ } }
+  try { await env.DB.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email) WHERE email IS NOT NULL').run(); } catch (e) { /* legacy duplicate emails: register still checks */ }
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_posts_user_due ON posts(user_id, status, scheduled_at)').run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_media_user ON media(user_id, created_at)').run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_agent_logs_user ON agent_logs(user_id, created_at)').run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id, created_at)').run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_post_metrics_post ON post_metrics(post_id, fetched_at)').run();
+  for (const table of ['posts', 'media', 'agent_logs']) {
+    await env.DB.prepare(`UPDATE ${table} SET user_id='owner' WHERE user_id IS NULL OR user_id=''`).run();
+  }
+  await env.DB.prepare(`INSERT OR IGNORE INTO users (id, email, display_name, plan_tier, monthly_quota, created_at)
+    VALUES ('owner', NULL, 'Owner', 'free', 10, ?)`).bind(now()).run();
+  schemaReady = true;
+}
+function publicUser(u) { return u ? { id: u.id, email: u.email || null, created_at: u.created_at || null } : null; }
+async function getUserById(env, id) {
+  if (id === OWNER_ID && !env.DB) return { id: OWNER_ID, email: null, created_at: null };
+  if (!env.DB) return memory.users.find(u => u.id === id) || null;
+  await ensureSchema(env);
+  return env.DB.prepare('SELECT id,email,created_at,password_hash FROM users WHERE id=?').bind(id).first();
+}
+async function getUserByEmail(env, email) {
+  if (!env.DB) return memory.users.find(u => u.email === email) || null;
+  await ensureSchema(env);
+  return env.DB.prepare('SELECT id,email,created_at,password_hash FROM users WHERE email=?').bind(email).first();
+}
+async function createSession(env, userId) {
+  const token = 'sess_' + randomToken(32);
+  const row = { id: uid(), user_id: userId, token_hash: await sha256Hex(token), created_at: now(),
+    expires_at: new Date(Date.now() + 30 * 86400e3).toISOString(), revoked_at: null };
+  if (!env.DB) memory.sessions.unshift(row);
+  else { await ensureSchema(env); await env.DB.prepare('INSERT INTO sessions(id,user_id,token_hash,created_at,expires_at,revoked_at) VALUES(?,?,?,?,?,?)')
+    .bind(row.id, row.user_id, row.token_hash, row.created_at, row.expires_at, null).run(); }
+  return token;
+}
+async function createApiKey(env, userId, name) {
+  const key = 'lc_live_' + randomToken(32);
+  const row = { id: uid(), user_id: userId, key_hash: await sha256Hex(key), prefix: key.slice(0, 8),
+    name: String(name || 'Default').slice(0, 80), created_at: now(), last_used_at: null, revoked_at: null };
+  if (!env.DB) memory.apiKeys.unshift(row);
+  else { await ensureSchema(env); await env.DB.prepare('INSERT INTO api_keys(id,user_id,key_hash,prefix,name,created_at,last_used_at,revoked_at) VALUES(?,?,?,?,?,?,?,?)')
+    .bind(row.id, row.user_id, row.key_hash, row.prefix, row.name, row.created_at, null, null).run(); }
+  return { key, record: keyRecord(row) };
+}
+function keyRecord(r) {
+  return { id: r.id, prefix: r.prefix, name: r.name || null, created_at: r.created_at,
+    last_used_at: r.last_used_at || null, revoked_at: r.revoked_at || null };
+}
+async function listApiKeys(env, userId) {
+  let rows;
+  if (!env.DB) rows = memory.apiKeys.filter(k => k.user_id === userId);
+  else { await ensureSchema(env); rows = (await env.DB.prepare('SELECT * FROM api_keys WHERE user_id=? ORDER BY created_at DESC').bind(userId).all()).results; }
+  return rows.map(keyRecord);
+}
+async function revokeApiKey(env, userId, id) {
+  if (!env.DB) {
+    const row = memory.apiKeys.find(k => k.id === id && k.user_id === userId);
+    if (!row) return null;
+    if (!row.revoked_at) row.revoked_at = now();
+    return keyRecord(row);
+  }
+  await ensureSchema(env);
+  const row = await env.DB.prepare('SELECT * FROM api_keys WHERE id=? AND user_id=?').bind(id, userId).first();
+  if (!row) return null;
+  if (!row.revoked_at) {
+    row.revoked_at = now();
+    await env.DB.prepare('UPDATE api_keys SET revoked_at=? WHERE id=? AND user_id=?').bind(row.revoked_at, id, userId).run();
+  }
+  return keyRecord(row);
+}
+async function registerUser(env, input) {
+  const email = String((input && input.email) || '').trim().toLowerCase();
+  const password = String((input && input.password) || '');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+    throw Object.assign(new Error('valid email is required'), { status: 400 });
+  }
+  if (password.length < 8) throw Object.assign(new Error('password must be at least 8 characters'), { status: 400 });
+  if (await getUserByEmail(env, email)) throw Object.assign(new Error('email already registered'), { status: 409 });
+  const user = { id: uid(), email, password_hash: await hashPassword(password), created_at: now() };
+  if (!env.DB) memory.users.unshift(user);
+  else {
+    await ensureSchema(env);
+    try {
+      await env.DB.prepare(`INSERT INTO users(id,email,display_name,plan_tier,monthly_quota,used_quota,topup_remaining,created_at,password_hash)
+        VALUES(?,?,NULL,'free',10,0,0,?,?)`).bind(user.id, email, user.created_at, user.password_hash).run();
+    } catch (e) {
+      if (/unique|constraint/i.test(String(e.message || e))) throw Object.assign(new Error('email already registered'), { status: 409 });
+      throw e;
+    }
+  }
+  const apiKey = await createApiKey(env, user.id, 'Default');
+  const token = await createSession(env, user.id);
+  return { token, api_key: apiKey.key, key: apiKey.record, user: publicUser(user) };
+}
+async function loginUser(env, input) {
+  const email = String((input && input.email) || '').trim().toLowerCase();
+  const password = String((input && input.password) || '');
+  const user = email ? await getUserByEmail(env, email) : null;
+  if (!user || !(await verifyPassword(password, user.password_hash))) {
+    throw Object.assign(new Error('invalid email or password'), { status: 401 });
+  }
+  return { token: await createSession(env, user.id), user: publicUser(user) };
+}
+async function resolveUser(req, env) {
+  const apiKey = req.headers.get('x-api-key') || '';
+  const bearer = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
+  // Legacy owner key (header or Bearer, as before).
+  for (const candidate of [apiKey, bearer]) {
+    if (candidate && env.API_KEY && timingSafeEqual(candidate, env.API_KEY)) {
+      if (env.DB) await ensureSchema(env);
+      return { id: OWNER_ID, email: null, auth_type: 'legacy' };
+    }
+  }
+  if (!apiKey && !bearer && env.ALLOW_OPEN_DEMO === '1') return { id: OWNER_ID, email: null, auth_type: 'demo' };
+  // Session token (Bearer sess_...).
+  if (bearer.startsWith('sess_')) {
+    const hash = await sha256Hex(bearer);
+    let session = null;
+    if (!env.DB) session = memory.sessions.find(x => x.token_hash === hash && !x.revoked_at && x.expires_at > now()) || null;
+    else { await ensureSchema(env); session = await env.DB.prepare('SELECT * FROM sessions WHERE token_hash=? AND revoked_at IS NULL AND expires_at>?').bind(hash, now()).first(); }
+    if (session) {
+      const user = await getUserById(env, session.user_id);
+      if (user) return { id: user.id, email: user.email || null, auth_type: 'session', session_id: session.id };
+    }
+    return null;
+  }
+  // Per-user API key (x-api-key or Bearer lc_live_...).
+  const candidate = apiKey || bearer;
+  if (candidate) {
+    const hash = await sha256Hex(candidate);
+    let row = null;
+    if (!env.DB) row = memory.apiKeys.find(k => k.key_hash === hash && !k.revoked_at) || null;
+    else { await ensureSchema(env); row = await env.DB.prepare('SELECT * FROM api_keys WHERE key_hash=? AND revoked_at IS NULL').bind(hash).first(); }
+    if (row) {
+      row.last_used_at = now();
+      if (env.DB) { try { await env.DB.prepare('UPDATE api_keys SET last_used_at=? WHERE id=?').bind(row.last_used_at, row.id).run(); } catch (e) {} }
+      const user = await getUserById(env, row.user_id);
+      if (user) return { id: user.id, email: user.email || null, auth_type: 'api_key', key_id: row.id };
+    }
+  }
+  return null;
+}
+async function logoutSession(env, user) {
+  if (!user || user.auth_type !== 'session') return { ok: true };
+  if (!env.DB) { const s = memory.sessions.find(x => x.id === user.session_id); if (s) s.revoked_at = now(); }
+  else { await ensureSchema(env); await env.DB.prepare('UPDATE sessions SET revoked_at=? WHERE id=? AND user_id=?').bind(now(), user.session_id, user.id).run(); }
+  return { ok: true };
+}
+function requireSession(user) {
+  if (!user || user.auth_type !== 'session') {
+    throw Object.assign(new Error('session login required for this action (API keys cannot manage keys or channel credentials)'), { status: 403 });
+  }
+}
+// Channel connections (per-user Bluesky app password, AES-GCM encrypted).
+async function getChannelConnection(env, userId, platform = 'bluesky') {
+  if (!env.DB) return memory.channels.find(c => c.user_id === userId && c.platform === platform) || null;
+  await ensureSchema(env);
+  return env.DB.prepare('SELECT * FROM channel_connections WHERE user_id=? AND platform=?').bind(userId, platform).first();
+}
+async function blueskyCredentials(env, userId) {
+  const conn = await getChannelConnection(env, userId, 'bluesky');
+  if (conn) return { handle: conn.handle, app_password: await decryptSecret(env, conn.secret_encrypted), source: 'connection' };
+  if (userId === OWNER_ID && env.BLUESKY_HANDLE && env.BLUESKY_APP_PASSWORD) {
+    return { handle: env.BLUESKY_HANDLE, app_password: env.BLUESKY_APP_PASSWORD, source: 'env' };
+  }
+  return null;
+}
+async function connectBluesky(env, userId, input) {
+  const handle = String((input && input.handle) || '').trim().replace(/^@/, '');
+  const appPassword = String((input && (input.app_password || input.appPassword)) || '');
+  if (!handle || !appPassword) throw Object.assign(new Error('handle and app_password are required'), { status: 400 });
+  const login = await fetch('https://bsky.social/xrpc/com.atproto.server.createSession', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ identifier: handle, password: appPassword })
+  });
+  if (!login.ok) throw Object.assign(new Error('Bluesky login failed (' + login.status + '): check handle and app password'), { status: 400 });
+  const row = { user_id: userId, platform: 'bluesky', handle, secret_encrypted: await encryptSecret(env, appPassword),
+    created_at: now(), updated_at: now() };
+  if (!env.DB) {
+    const i = memory.channels.findIndex(c => c.user_id === userId && c.platform === 'bluesky');
+    if (i >= 0) { row.created_at = memory.channels[i].created_at; memory.channels[i] = row; } else memory.channels.unshift(row);
+  } else {
+    await ensureSchema(env);
+    await env.DB.prepare(`INSERT INTO channel_connections(user_id,platform,handle,secret_encrypted,created_at,updated_at)
+      VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,platform) DO UPDATE SET handle=excluded.handle,
+      secret_encrypted=excluded.secret_encrypted, updated_at=excluded.updated_at`)
+      .bind(row.user_id, row.platform, row.handle, row.secret_encrypted, row.created_at, row.updated_at).run();
+  }
+  await log(env, 'channel_connected', { platform: 'bluesky', handle }, null, userId);
+  return { platform: 'bluesky', handle, connected: true, created_at: row.created_at };
+}
+async function listChannels(env, userId) {
+  let rows;
+  if (!env.DB) rows = memory.channels.filter(c => c.user_id === userId);
+  else { await ensureSchema(env); rows = (await env.DB.prepare('SELECT user_id,platform,handle,created_at,updated_at FROM channel_connections WHERE user_id=? ORDER BY platform').bind(userId).all()).results; }
+  const out = rows.map(r => ({ platform: r.platform, handle: r.handle, connected: true, source: 'connection', created_at: r.created_at }));
+  if (userId === OWNER_ID && env.BLUESKY_HANDLE && env.BLUESKY_APP_PASSWORD && !out.some(c => c.platform === 'bluesky')) {
+    out.push({ platform: 'bluesky', handle: env.BLUESKY_HANDLE, connected: true, source: 'env', created_at: null });
+  }
+  return out;
+}
+async function disconnectChannel(env, userId, platform) {
+  if (!env.DB) {
+    const before = memory.channels.length;
+    memory.channels = memory.channels.filter(c => !(c.user_id === userId && c.platform === platform));
+    if (memory.channels.length === before) return null;
+  } else {
+    await ensureSchema(env);
+    const res = await env.DB.prepare('DELETE FROM channel_connections WHERE user_id=? AND platform=?').bind(userId, platform).run();
+    if (!res.meta || res.meta.changes !== 1) return null;
+  }
+  await log(env, 'channel_disconnected', { platform }, null, userId);
+  return { ok: true, platform };
+}
+
 
 // ---- Media (images): layered storage ----
 // Default: external URL media (agent hosts the file, we store only the link).
@@ -36,20 +354,7 @@ const json = (data, status = 200) => new Response(JSON.stringify(data), {
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 const MEDIA_MAX_BYTES = 10 * 1024 * 1024;
 const BLUESKY_IMAGE_MAX_BYTES = 1000000; // Bluesky blob limit per image
-let mediaSchemaReady = false;
-async function ensureMediaSchema(env) {
-  if (!env.DB || mediaSchemaReady) return;
-  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS media (
-    id TEXT PRIMARY KEY, filename TEXT NOT NULL, content_type TEXT NOT NULL,
-    size INTEGER NOT NULL, alt TEXT, created_at TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT 'kv', external_url TEXT)`).run();
-  // Pre-existing media tables (earlier builds) gain the layered-storage columns.
-  try { await env.DB.prepare("ALTER TABLE media ADD COLUMN source TEXT NOT NULL DEFAULT 'kv'").run(); } catch (e) { /* already there */ }
-  try { await env.DB.prepare('ALTER TABLE media ADD COLUMN external_url TEXT').run(); } catch (e) { /* already there */ }
-  try { await env.DB.prepare("ALTER TABLE posts ADD COLUMN media_ids TEXT NOT NULL DEFAULT '[]'").run(); }
-  catch (e) { /* column already exists on migrated DBs */ }
-  mediaSchemaReady = true;
-}
+async function ensureMediaSchema(env) { await ensureSchema(env); }
 function parseMediaIds(v) {
   if (Array.isArray(v)) return v;
   try { const a = JSON.parse(v || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; }
@@ -69,26 +374,32 @@ function mediaResponse(m) {
   const warnings = m.size > BLUESKY_IMAGE_MAX_BYTES
     ? ['MEDIA_TOO_LARGE_FOR_BLUESKY: image is ' + m.size + ' bytes, Bluesky limit is ' + BLUESKY_IMAGE_MAX_BYTES + ' bytes; compress/resize before publishing to Bluesky']
     : [];
-  return { ...m, url: '/api/media/' + m.id, bluesky_ready: !warnings.length, warnings };
+  const { user_id, ...pub } = m;
+  return { ...pub, url: '/api/media/' + m.id, bluesky_ready: !warnings.length, warnings };
 }
-async function getMediaMeta(env, id) {
-  if (!env.DB) return normalizeMedia(memory.media.find(m => m.id === id) || null);
+async function getMediaMeta(env, id, userId = null) {
+  if (!env.DB) return normalizeMedia(memory.media.find(m => m.id === id && (!userId || (m.user_id || OWNER_ID) === userId)) || null);
   await ensureMediaSchema(env);
-  return normalizeMedia(await env.DB.prepare('SELECT * FROM media WHERE id=?').bind(id).first());
+  const row = userId
+    ? await env.DB.prepare('SELECT * FROM media WHERE id=? AND user_id=?').bind(id, userId).first()
+    : await env.DB.prepare('SELECT * FROM media WHERE id=?').bind(id).first();
+  return normalizeMedia(row);
 }
+const mediaKvKey = (meta) => 'media/' + (meta.user_id || OWNER_ID) + '/' + meta.id;
+const legacyMediaKvKey = (id) => 'media/' + id;
 async function saveMediaMeta(env, meta) {
   if (!env.DB) { memory.media.unshift(meta); return meta; }
   await ensureMediaSchema(env);
-  await env.DB.prepare('INSERT INTO media(id,filename,content_type,size,alt,created_at,source,external_url) VALUES(?,?,?,?,?,?,?,?)')
-    .bind(meta.id, meta.filename, meta.content_type, meta.size, meta.alt, meta.created_at, meta.source, meta.external_url).run();
+  await env.DB.prepare('INSERT INTO media(id,filename,content_type,size,alt,created_at,source,external_url,user_id) VALUES(?,?,?,?,?,?,?,?,?)')
+    .bind(meta.id, meta.filename, meta.content_type, meta.size, meta.alt, meta.created_at, meta.source, meta.external_url, meta.user_id || OWNER_ID).run();
   return meta;
 }
-async function listMedia(env) {
+async function listMedia(env, userId = OWNER_ID) {
   let rows;
-  if (!env.DB) rows = [...memory.media].sort((a, b) => b.created_at.localeCompare(a.created_at));
+  if (!env.DB) rows = memory.media.filter(m => (m.user_id || OWNER_ID) === userId).sort((a, b) => b.created_at.localeCompare(a.created_at));
   else {
     await ensureMediaSchema(env);
-    rows = (await env.DB.prepare('SELECT * FROM media ORDER BY created_at DESC LIMIT 100').all()).results;
+    rows = (await env.DB.prepare('SELECT * FROM media WHERE user_id=? ORDER BY created_at DESC LIMIT 100').bind(userId).all()).results;
   }
   return rows.map(m => mediaResponse(m));
 }
@@ -192,7 +503,7 @@ async function probeExternalImage(u) {
   }
   return { content_type: contentType, size: Number.isFinite(size) && size > 0 ? size : 0 };
 }
-async function registerUrlMedia(env, input) {
+async function registerUrlMedia(env, input, userId = OWNER_ID) {
   const u = validateExternalUrl(input && input.url);
   const probe = await probeExternalImage(u);
   let filename = String((input && input.filename) || '').trim();
@@ -203,13 +514,13 @@ async function registerUrlMedia(env, input) {
   const meta = {
     id: uid(), filename: filename.slice(0, 200), content_type: probe.content_type,
     size: probe.size, alt: String((input && (input.alt || input.alt_text)) || '').slice(0, 1000) || null,
-    created_at: now(), source: 'url', external_url: u.href
+    created_at: now(), source: 'url', external_url: u.href, user_id: userId
   };
   await saveMediaMeta(env, meta);
-  await log(env, 'media_registered_url', { media_id: meta.id, filename: meta.filename, content_type: meta.content_type, size: meta.size, external_url: meta.external_url });
+  await log(env, 'media_registered_url', { media_id: meta.id, filename: meta.filename, content_type: meta.content_type, size: meta.size, external_url: meta.external_url }, null, userId);
   return mediaResponse(meta);
 }
-async function uploadMedia(env, req) {
+async function uploadMedia(env, req, userId = OWNER_ID) {
   if (!env.MEDIA_KV) throw mediaStorageError();
   const url = new URL(req.url);
   let bytes, contentType, filename, alt;
@@ -240,14 +551,14 @@ async function uploadMedia(env, req) {
   const meta = {
     id: uid(), filename: String(filename).slice(0, 200), content_type: contentType,
     size: bytes.length, alt: String(alt || '').slice(0, 1000) || null, created_at: now(),
-    source: 'kv', external_url: null
+    source: 'kv', external_url: null, user_id: userId
   };
-  await env.MEDIA_KV.put('media/' + meta.id, bytes, {
+  await env.MEDIA_KV.put(mediaKvKey(meta), bytes, {
     metadata: { content_type: contentType, filename: meta.filename.slice(0, 100) }
   });
   try { await saveMediaMeta(env, meta); }
-  catch (e) { try { await env.MEDIA_KV.delete('media/' + meta.id); } catch (_) {} throw e; }
-  await log(env, 'media_uploaded', { media_id: meta.id, filename: meta.filename, content_type: meta.content_type, size: meta.size });
+  catch (e) { try { await env.MEDIA_KV.delete(mediaKvKey(meta)); } catch (_) {} throw e; }
+  await log(env, 'media_uploaded', { media_id: meta.id, filename: meta.filename, content_type: meta.content_type, size: meta.size }, null, userId);
   return mediaResponse(meta);
 }
 async function serveMedia(env, id) {
@@ -262,11 +573,14 @@ async function serveMedia(env, id) {
   }
   if (!env.MEDIA_KV) throw mediaStorageError();
   let bytes = null, kvContentType = null;
-  if (typeof env.MEDIA_KV.getWithMetadata === 'function') {
-    const got = await env.MEDIA_KV.getWithMetadata('media/' + id, { type: 'arrayBuffer' });
-    if (got) { bytes = got.value; kvContentType = got.metadata && got.metadata.content_type; }
-  } else {
-    bytes = await env.MEDIA_KV.get('media/' + id, 'arrayBuffer');
+  for (const kvKey of [mediaKvKey(meta), legacyMediaKvKey(id)]) {
+    if (typeof env.MEDIA_KV.getWithMetadata === 'function') {
+      const got = await env.MEDIA_KV.getWithMetadata(kvKey, { type: 'arrayBuffer' });
+      if (got) { bytes = got.value; kvContentType = got.metadata && got.metadata.content_type; }
+    } else {
+      bytes = await env.MEDIA_KV.get(kvKey, 'arrayBuffer');
+    }
+    if (bytes) break;
   }
   if (!bytes) return null;
   const safeName = String(meta.filename || 'image').replace(/[^A-Za-z0-9._-]/g, '_');
@@ -278,16 +592,17 @@ async function serveMedia(env, id) {
     }
   });
 }
-async function deleteMedia(env, id) {
-  const meta = await getMediaMeta(env, id);
+async function deleteMedia(env, id, userId = OWNER_ID) {
+  const meta = await getMediaMeta(env, id, userId);
   if (!meta) return false;
   if (meta.source === 'kv') {
     if (!env.MEDIA_KV) throw mediaStorageError();
-    await env.MEDIA_KV.delete('media/' + id);
+    await env.MEDIA_KV.delete(mediaKvKey(meta));
+    await env.MEDIA_KV.delete(legacyMediaKvKey(id));
   }
   if (!env.DB) memory.media = memory.media.filter(m => m.id !== id);
-  else await env.DB.prepare('DELETE FROM media WHERE id=?').bind(id).run();
-  await log(env, 'media_deleted', { media_id: id, filename: meta.filename, source: meta.source });
+  else await env.DB.prepare('DELETE FROM media WHERE id=? AND user_id=?').bind(id, userId).run();
+  await log(env, 'media_deleted', { media_id: id, filename: meta.filename, source: meta.source }, null, userId);
   return true;
 }
 // Resolve publishable bytes from either layer. External bytes are fetched at
@@ -320,7 +635,7 @@ async function resolveMediaBytes(env, meta) {
     return { bytes, content_type: contentType };
   }
   if (!env.MEDIA_KV) throw mediaStorageError();
-  const bytes = await env.MEDIA_KV.get('media/' + meta.id, 'arrayBuffer');
+  const bytes = await env.MEDIA_KV.get(mediaKvKey(meta), 'arrayBuffer') || await env.MEDIA_KV.get(legacyMediaKvKey(meta.id), 'arrayBuffer');
   if (!bytes) throw new Error('MEDIA_NOT_FOUND: media ' + meta.id + ' bytes missing from KV storage');
   if (bytes.byteLength > BLUESKY_IMAGE_MAX_BYTES) {
     throw new Error('MEDIA_TOO_LARGE_FOR_BLUESKY: image ' + meta.filename + ' is ' + bytes.byteLength + ' bytes, Bluesky limit is ' + BLUESKY_IMAGE_MAX_BYTES + ' bytes');
@@ -328,93 +643,98 @@ async function resolveMediaBytes(env, meta) {
   return { bytes, content_type: meta.content_type };
 }
 
-async function listPosts(env) {
-  if (!env.DB) return [...memory.posts].sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at)).map(decoratePost);
+async function listPosts(env, userId = null) {
+  if (!env.DB) return memory.posts.filter(p => !userId || (p.user_id || OWNER_ID) === userId)
+    .sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at)).map(p => decoratePost({ ...p }));
   await ensureMediaSchema(env);
-  const { results } = await env.DB.prepare('SELECT * FROM posts ORDER BY scheduled_at ASC').all();
+  const { results } = userId
+    ? await env.DB.prepare('SELECT * FROM posts WHERE user_id=? ORDER BY scheduled_at ASC').bind(userId).all()
+    : await env.DB.prepare('SELECT * FROM posts ORDER BY scheduled_at ASC').all();
   return results.map(r => decoratePost({ ...r, channels: JSON.parse(r.channels || '[]') }));
 }
-async function getPost(env, id) {
-  if (!env.DB) return decoratePost(memory.posts.find(p => p.id === id) || null);
+async function getPost(env, id, userId = null) {
+  if (!env.DB) { const p = memory.posts.find(p => p.id === id && (!userId || (p.user_id || OWNER_ID) === userId)); return p ? decoratePost({ ...p }) : null; }
   await ensureMediaSchema(env);
-  const r = await env.DB.prepare('SELECT * FROM posts WHERE id=?').bind(id).first();
+  const r = userId
+    ? await env.DB.prepare('SELECT * FROM posts WHERE id=? AND user_id=?').bind(id, userId).first()
+    : await env.DB.prepare('SELECT * FROM posts WHERE id=?').bind(id).first();
   return r ? decoratePost({ ...r, channels: JSON.parse(r.channels || '[]') }) : null;
 }
 async function savePost(env, p) {
   if (!env.DB) {
+    p.user_id = p.user_id || OWNER_ID;
     const i = memory.posts.findIndex(x => x.id === p.id);
-    if (i >= 0) memory.posts[i] = p; else memory.posts.push(p);
+    if (i >= 0) memory.posts[i] = { ...p }; else memory.posts.push({ ...p });
     return p;
   }
   await ensureMediaSchema(env);
   decoratePost(p);
-  await env.DB.prepare(`INSERT INTO posts(id,title,body,channels,media_ids,scheduled_at,status,source,external_id,error,attempts,reject_reason,approved_at,published_at,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,body=excluded.body,channels=excluded.channels,media_ids=excluded.media_ids,
+  p.user_id = p.user_id || OWNER_ID;
+  await env.DB.prepare(`INSERT INTO posts(id,title,body,channels,media_ids,scheduled_at,status,source,external_id,error,attempts,reject_reason,approved_at,published_at,created_at,updated_at,user_id)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,body=excluded.body,channels=excluded.channels,media_ids=excluded.media_ids,
     scheduled_at=excluded.scheduled_at,status=excluded.status,source=excluded.source,external_id=excluded.external_id,error=excluded.error,attempts=excluded.attempts,
-    reject_reason=excluded.reject_reason,approved_at=excluded.approved_at,published_at=excluded.published_at,updated_at=excluded.updated_at`)
+    reject_reason=excluded.reject_reason,approved_at=excluded.approved_at,published_at=excluded.published_at,updated_at=excluded.updated_at
+    WHERE posts.user_id=excluded.user_id`)
     .bind(p.id, p.title, p.body, JSON.stringify(p.channels), JSON.stringify(p.media_ids), p.scheduled_at, p.status, p.source, p.external_id || null, p.error || null, p.attempts || 0,
-      p.reject_reason || null, p.approved_at || null, p.published_at || null, p.created_at, p.updated_at).run();
+      p.reject_reason || null, p.approved_at || null, p.published_at || null, p.created_at, p.updated_at, p.user_id).run();
   return p;
 }
-async function deletePost(env, id) {
-  const p = await getPost(env, id);
+async function deletePost(env, id, userId = OWNER_ID) {
+  const p = await getPost(env, id, userId);
   if (!p) return null;
   if (p.status === 'published' || p.status === 'publishing') {
     throw Object.assign(new Error('published post cannot be deleted (receipts are kept)'), { status: 409 });
   }
   if (!env.DB) memory.posts = memory.posts.filter(x => x.id !== id);
-  else await env.DB.prepare('DELETE FROM posts WHERE id=?').bind(id).run();
-  await log(env, 'deleted', { title: p.title, status: p.status }, id);
+  else await env.DB.prepare('DELETE FROM posts WHERE id=? AND user_id=?').bind(id, userId).run();
+  await log(env, 'deleted', { title: p.title, status: p.status }, id, userId);
   return { ok: true, id };
 }
-async function log(env, action, detail, postId = null) {
-  const row = { id: uid(), post_id: postId, action, detail: typeof detail === 'string' ? detail : JSON.stringify(detail || {}), created_at: now() };
+async function log(env, action, detail, postId = null, userId = OWNER_ID) {
+  const row = { id: uid(), post_id: postId, action, detail: typeof detail === 'string' ? detail : JSON.stringify(detail || {}), created_at: now(), user_id: userId || OWNER_ID };
   if (!env.DB) memory.logs.unshift(row);
-  else await env.DB.prepare('INSERT INTO agent_logs(id,post_id,action,detail,created_at) VALUES(?,?,?,?,?)').bind(row.id, row.post_id, row.action, row.detail, row.created_at).run();
+  else { await ensureSchema(env); await env.DB.prepare('INSERT INTO agent_logs(id,post_id,action,detail,created_at,user_id) VALUES(?,?,?,?,?,?)').bind(row.id, row.post_id, row.action, row.detail, row.created_at, row.user_id).run(); }
   return row;
 }
-async function postReceipt(env, id) {
-  const post = await getPost(env, id);
+async function postReceipt(env, id, userId = OWNER_ID) {
+  const post = await getPost(env, id, userId);
   if (!post) return null;
   let events;
-  if (!env.DB) events = memory.logs.filter(l => l.post_id === id).slice().reverse();
-  else events = (await env.DB.prepare('SELECT * FROM agent_logs WHERE post_id=? ORDER BY created_at ASC').bind(id).all()).results;
+  if (!env.DB) events = memory.logs.filter(l => l.post_id === id && (l.user_id || OWNER_ID) === userId).slice().reverse();
+  else events = (await env.DB.prepare('SELECT * FROM agent_logs WHERE post_id=? AND user_id=? ORDER BY created_at ASC').bind(id, userId).all()).results;
   return { post, events };
 }
-async function listLogs(env) {
-  if (!env.DB) return memory.logs.slice(0, 50);
-  const { results } = await env.DB.prepare('SELECT * FROM agent_logs ORDER BY created_at DESC LIMIT 50').all();
+async function listLogs(env, userId = OWNER_ID) {
+  if (!env.DB) return memory.logs.filter(l => (l.user_id || OWNER_ID) === userId).slice(0, 50);
+  await ensureSchema(env);
+  const { results } = await env.DB.prepare('SELECT * FROM agent_logs WHERE user_id=? ORDER BY created_at DESC LIMIT 50').bind(userId).all();
   return results;
 }
 
-function authorized(req, env) {
-  if (!env.API_KEY) return env.ALLOW_OPEN_DEMO === '1'; // fail closed: public deploy must set API_KEY
-  const key = req.headers.get('x-api-key') || (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
-  if (key.length !== env.API_KEY.length) return false;
-  let diff = 0; for (let i = 0; i < key.length; i++) diff |= key.charCodeAt(i) ^ env.API_KEY.charCodeAt(i);
-  return diff === 0;
-}
 const CHANNELS = ['bluesky','threads','x','instagram','facebook','tiktok','xiaohongshu','manual'];
 
 // Settings: D1 table (lazily created so deploy alone works on the live DB),
 // overriding env defaults. In-memory mirror for smoke tests / demo.
 const APPROVAL_MODES = ['auto', 'review', 'manual'];
-async function ensureSettingsTable(env) {
-  if (env.DB) await env.DB.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)').run();
-}
-async function getSettings(env) {
+async function ensureSettingsTable(env) { await ensureSchema(env); }
+const settingKey = (userId, key) => userId + ':' + key;
+async function getSettings(env, userId = OWNER_ID) {
   let stored = {};
   if (env.DB) {
     await ensureSettingsTable(env);
-    const { results } = await env.DB.prepare('SELECT key, value FROM settings').all();
-    for (const r of results) stored[r.key] = r.value;
-  } else stored = { ...memory.settings };
+    const { results } = await env.DB.prepare('SELECT key, value FROM settings WHERE key LIKE ? OR key IN (?,?)')
+      .bind(userId + ':%', 'approval_mode', 'daily_post_cap').all();
+    for (const r of results) {
+      if (r.key.startsWith(userId + ':')) stored[r.key.slice(userId.length + 1)] = r.value;
+      else if (userId === OWNER_ID && stored[r.key] === undefined) stored[r.key] = r.value; // pre-multi-user owner settings
+    }
+  } else stored = { ...(memory.settings[userId] || {}) };
   const mode = APPROVAL_MODES.includes(stored.approval_mode) ? stored.approval_mode
     : APPROVAL_MODES.includes((env.APPROVAL_MODE || '').toLowerCase()) ? env.APPROVAL_MODE.toLowerCase() : 'review';
   const capRaw = parseInt(stored.daily_post_cap ?? env.DAILY_POST_CAP ?? '20', 10);
   return { approval_mode: mode, daily_post_cap: Number.isFinite(capRaw) ? Math.min(1000, Math.max(1, capRaw)) : 20 };
 }
-async function updateSettings(env, input) {
+async function updateSettings(env, input, userId = OWNER_ID) {
   const patch = {};
   if (input.approval_mode !== undefined) {
     if (!APPROVAL_MODES.includes(input.approval_mode)) throw Object.assign(new Error('approval_mode must be auto, review or manual'), { status: 400 });
@@ -429,16 +749,19 @@ async function updateSettings(env, input) {
   if (env.DB) {
     await ensureSettingsTable(env);
     for (const [k, v] of Object.entries(patch)) {
-      await env.DB.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(k, v).run();
+      await env.DB.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(settingKey(userId, k), v).run();
     }
-  } else Object.assign(memory.settings, patch);
-  await log(env, 'settings_updated', patch);
-  return getSettings(env);
+  } else { memory.settings[userId] = { ...(memory.settings[userId] || {}), ...patch }; }
+  await log(env, 'settings_updated', patch, null, userId);
+  return getSettings(env, userId);
 }
-function platformStatus(env) {
-  const bluesky = Boolean(env.BLUESKY_HANDLE && env.BLUESKY_APP_PASSWORD);
+async function platformStatus(env, userId = OWNER_ID) {
+  const conn = await getChannelConnection(env, userId, 'bluesky').catch(() => null);
+  const envFallback = userId === OWNER_ID && env.BLUESKY_HANDLE && env.BLUESKY_APP_PASSWORD;
+  const bluesky = Boolean(conn || envFallback);
+  const handle = conn ? conn.handle : envFallback ? env.BLUESKY_HANDLE : null;
   return [
-    { id: 'bluesky', name: 'Bluesky', connected: bluesky, note: bluesky ? 'Connected as ' + env.BLUESKY_HANDLE : 'Add BLUESKY_HANDLE + BLUESKY_APP_PASSWORD secrets to connect' },
+    { id: 'bluesky', name: 'Bluesky', connected: bluesky, handle, note: bluesky ? 'Connected as ' + handle : 'Connect your Bluesky handle + app password below' },
     { id: 'threads', name: 'Threads', connected: false, note: 'Not connected — Meta developer review required' },
     { id: 'x', name: 'X', connected: false, note: 'Not connected — API access required' },
     { id: 'facebook', name: 'Facebook', connected: false, note: 'Not connected — Meta developer review required' },
@@ -446,8 +769,8 @@ function platformStatus(env) {
     { id: 'tiktok', name: 'TikTok', connected: false, note: 'Not connected — developer review required' },
   ];
 }
-async function settingsResponse(env) {
-  return { ...(await getSettings(env)), platforms: platformStatus(env) };
+async function settingsResponse(env, userId = OWNER_ID) {
+  return { ...(await getSettings(env, userId)), platforms: await platformStatus(env, userId) };
 }
 function validTime(v) { const d = new Date(v); return Number.isFinite(d.getTime()) ? d.toISOString() : null; }
 
@@ -458,31 +781,32 @@ function initialStatus(mode, body, source) {
   if (mode === 'manual') return 'pending_approval';
   return (source === 'ui' || source === 'human') ? 'scheduled' : 'pending_approval'; // review
 }
-async function validateMediaIds(env, ids) {
+async function validateMediaIds(env, ids, userId = OWNER_ID) {
   if (!Array.isArray(ids) || ids.some(x => typeof x !== 'string')) {
     throw Object.assign(new Error('media_ids must be an array of media id strings (register via POST /api/media/url or upload via POST /api/media first)'), { status: 400 });
   }
   const unique = [...new Set(ids)];
   if (unique.length > 4) throw Object.assign(new Error('at most 4 images per post'), { status: 400 });
   for (const mid of unique) {
-    if (!(await getMediaMeta(env, mid))) throw Object.assign(new Error('unknown media id: ' + mid), { status: 400 });
+    if (!(await getMediaMeta(env, mid, userId))) throw Object.assign(new Error('unknown media id: ' + mid), { status: 400 });
   }
   return unique;
 }
-async function createPost(env, input, source = 'api') {
+async function createPost(env, input, source = 'api', userId = OWNER_ID) {
   const body = String(input.body || input.caption || '').trim();
   if (!body) throw Object.assign(new Error('body is required'), { status: 400 });
   const when = input.scheduled_at ? validTime(input.scheduled_at) : new Date(Date.now() + 3600e3).toISOString();
   if (!when) throw Object.assign(new Error('scheduled_at must be ISO 8601'), { status: 400 });
-  const settings = await getSettings(env);
+  const settings = await getSettings(env, userId);
   const cap = settings.daily_post_cap;
   const dayStart = now().slice(0, 10) + 'T00:00:00.000Z';
+  await ensureSchema(env);
   const todayCount = env.DB
-    ? (await env.DB.prepare('SELECT COUNT(*) AS n FROM posts WHERE created_at>=?').bind(dayStart).first()).n
-    : memory.posts.filter(x => x.created_at >= dayStart).length;
+    ? (await env.DB.prepare('SELECT COUNT(*) AS n FROM posts WHERE created_at>=? AND user_id=?').bind(dayStart, userId).first()).n
+    : memory.posts.filter(x => x.created_at >= dayStart && (x.user_id || OWNER_ID) === userId).length;
   if (todayCount >= cap) throw Object.assign(new Error('daily post cap reached (' + cap + ')'), { status: 429 });
   const channels = (Array.isArray(input.channels) ? input.channels : ['bluesky']).filter(c => CHANNELS.includes(c));
-  const mediaIds = input.media_ids !== undefined ? await validateMediaIds(env, input.media_ids) : [];
+  const mediaIds = input.media_ids !== undefined ? await validateMediaIds(env, input.media_ids, userId) : [];
   const p = {
     id: uid(),
     title: String(input.title || 'Untitled post').slice(0, 200),
@@ -493,16 +817,16 @@ async function createPost(env, input, source = 'api') {
     status: initialStatus(settings.approval_mode, body, input.source || source), attempts: 0,
     source: input.source || source,
     external_id: null, error: null, reject_reason: null, approved_at: null, published_at: null,
-    created_at: now(), updated_at: now()
+    created_at: now(), updated_at: now(), user_id: userId
   };
   await savePost(env, p);
-  await log(env, 'created', { source: p.source, title: p.title, scheduled_at: p.scheduled_at, status: p.status, channels: p.channels, media_ids: p.media_ids }, p.id);
+  await log(env, 'created', { source: p.source, title: p.title, scheduled_at: p.scheduled_at, status: p.status, channels: p.channels, media_ids: p.media_ids }, p.id, userId);
   return decoratePost(p);
 }
-async function reschedule(env, id, scheduled_at) {
+async function reschedule(env, id, scheduled_at, userId = OWNER_ID) {
   scheduled_at = validTime(scheduled_at);
   if (!scheduled_at) throw Object.assign(new Error('scheduled_at must be ISO 8601'), { status: 400 });
-  const p = await getPost(env, id);
+  const p = await getPost(env, id, userId);
   if (!p) return null;
   if (p.status === 'published' || p.status === 'publishing') {
     throw Object.assign(new Error('published post cannot be rescheduled'), { status: 409 });
@@ -510,16 +834,16 @@ async function reschedule(env, id, scheduled_at) {
   p.scheduled_at = scheduled_at; p.updated_at = now();
   if (p.status === 'failed' || p.status === 'ready') { p.status = 'scheduled'; p.error = null; p.attempts = 0; }
   await savePost(env, p);
-  await log(env, 'rescheduled', { title: p.title, scheduled_at }, p.id);
+  await log(env, 'rescheduled', { title: p.title, scheduled_at }, p.id, userId);
   return decoratePost(p);
 }
 // Edit any subset of title/body/channels/media_ids/scheduled_at.
 // Published/publishing posts are immutable (409) so receipts stay truthful.
 // Content edits to a scheduled post re-run the approval policy, so an agent
 // cannot edit approved copy into something the human never saw.
-async function updatePost(env, id, input, source = 'api') {
+async function updatePost(env, id, input, source = 'api', userId = OWNER_ID) {
   input = input || {};
-  const p = await getPost(env, id);
+  const p = await getPost(env, id, userId);
   if (!p) return null;
   if (p.status === 'published' || p.status === 'publishing') {
     throw Object.assign(new Error('published post cannot be edited'), { status: 409 });
@@ -542,7 +866,7 @@ async function updatePost(env, id, input, source = 'api') {
     next.channels = [...new Set(input.channels.filter(c => CHANNELS.includes(c)))];
     if (!next.channels.length) throw Object.assign(new Error('channels must include at least one known channel (' + CHANNELS.join(', ') + ')'), { status: 400 });
   }
-  if (input.media_ids !== undefined) next.media_ids = await validateMediaIds(env, input.media_ids);
+  if (input.media_ids !== undefined) next.media_ids = await validateMediaIds(env, input.media_ids, userId);
   if (input.scheduled_at !== undefined) {
     next.scheduled_at = validTime(input.scheduled_at);
     if (!next.scheduled_at) throw Object.assign(new Error('scheduled_at must be ISO 8601'), { status: 400 });
@@ -556,7 +880,7 @@ async function updatePost(env, id, input, source = 'api') {
   }
   if (contentChanged && (next.status === 'scheduled'
     || (next.status === 'rejected' && (input.source === 'ui' || input.source === 'human' || source === 'ui' || source === 'human')))) {
-    const settings = await getSettings(env);
+    const settings = await getSettings(env, userId);
     next.status = initialStatus(settings.approval_mode, next.body, input.source || source);
     if (next.status === 'pending_approval') next.approved_at = null;
     next.reject_reason = null;
@@ -564,35 +888,37 @@ async function updatePost(env, id, input, source = 'api') {
   next.updated_at = now();
   await savePost(env, next);
   if (fields.length === 1 && fields[0] === 'scheduled_at') {
-    await log(env, 'rescheduled', { title: next.title, scheduled_at: next.scheduled_at }, next.id);
+    await log(env, 'rescheduled', { title: next.title, scheduled_at: next.scheduled_at }, next.id, userId);
   } else {
-    await log(env, 'edited', { title: next.title, fields, status: next.status }, next.id);
+    await log(env, 'edited', { title: next.title, fields, status: next.status }, next.id, userId);
   }
   return decoratePost(next);
 }
-async function approvePost(env, id) {
-  const p = await getPost(env, id);
+async function approvePost(env, id, userId = OWNER_ID) {
+  const p = await getPost(env, id, userId);
   if (!p) return null;
   if (p.status !== 'pending_approval') throw Object.assign(new Error('post is not pending approval (status=' + p.status + ')'), { status: 409 });
   p.status = 'scheduled'; p.approved_at = now(); p.reject_reason = null; p.updated_at = now();
   await savePost(env, p);
-  await log(env, 'approved', { title: p.title, scheduled_at: p.scheduled_at }, p.id);
+  await log(env, 'approved', { title: p.title, scheduled_at: p.scheduled_at }, p.id, userId);
   return p;
 }
-async function rejectPost(env, id, reason) {
-  const p = await getPost(env, id);
+async function rejectPost(env, id, reason, userId = OWNER_ID) {
+  const p = await getPost(env, id, userId);
   if (!p) return null;
   if (p.status === 'published') throw Object.assign(new Error('published post cannot be rejected'), { status: 409 });
   p.status = 'rejected'; p.reject_reason = String(reason || 'rejected by human').slice(0, 500); p.updated_at = now();
   await savePost(env, p);
-  await log(env, 'rejected', { title: p.title, reason: p.reject_reason }, p.id);
+  await log(env, 'rejected', { title: p.title, reason: p.reject_reason }, p.id, userId);
   return p;
 }
 
 async function publishBluesky(env, p) {
+  const creds = await blueskyCredentials(env, p.user_id || OWNER_ID);
+  if (!creds) throw new Error('BLUESKY_NOT_CONNECTED: connect a Bluesky handle + app password in Settings');
   const login = await fetch('https://bsky.social/xrpc/com.atproto.server.createSession', {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ identifier: env.BLUESKY_HANDLE, password: env.BLUESKY_APP_PASSWORD })
+    body: JSON.stringify({ identifier: creds.handle, password: creds.app_password })
   });
   if (!login.ok) throw new Error('Bluesky login failed: ' + login.status);
   const session = await login.json();
@@ -601,7 +927,7 @@ async function publishBluesky(env, p) {
   if (mediaIds.length) {
     const images = [];
     for (const mid of mediaIds) {
-      const meta = await getMediaMeta(env, mid);
+      const meta = await getMediaMeta(env, mid, p.user_id || OWNER_ID);
       if (!meta) throw new Error('MEDIA_NOT_FOUND: media ' + mid + ' metadata missing');
       const { bytes, content_type } = await resolveMediaBytes(env, meta);
       const up = await fetch('https://bsky.social/xrpc/com.atproto.repo.uploadBlob', {
@@ -624,8 +950,8 @@ async function publishBluesky(env, p) {
   return (await res.json()).uri;
 }
 
-async function publishDue(env) {
-  const due = (await listPosts(env)).filter(p => p.status === 'scheduled' && p.scheduled_at <= now());
+async function publishDue(env, userId = null) {
+  const due = (await listPosts(env, userId)).filter(p => p.status === 'scheduled' && p.scheduled_at <= now());
   const out = [];
   for (const p of due) {
     // Claim first so cron + manual publish cannot double-post the same item.
@@ -637,7 +963,7 @@ async function publishDue(env) {
       p.status = 'publishing';
     }
     try {
-      if (p.channels.includes('bluesky') && env.BLUESKY_HANDLE && env.BLUESKY_APP_PASSWORD) {
+      if (p.channels.includes('bluesky') && await blueskyCredentials(env, p.user_id || OWNER_ID).catch(() => null)) {
         p.external_id = await publishBluesky(env, p);
         p.status = 'published'; p.published_at = now();
       } else {
@@ -655,22 +981,14 @@ async function publishDue(env) {
     p.updated_at = now();
     await savePost(env, p);
     await log(env, p.status === 'published' ? 'published' : p.status === 'failed' ? 'failed' : p.status === 'ready' ? 'ready_manual' : 'publish_retry',
-      { title: p.title, status: p.status, external_id: p.external_id, attempts: p.attempts, error: p.error ? { code: (/^(MEDIA_[A-Z_]+)/.exec(p.error) || [])[1] || 'PUBLISH_ERROR', message: p.error } : null }, p.id);
+      { title: p.title, status: p.status, external_id: p.external_id, attempts: p.attempts, error: p.error ? { code: (/^(MEDIA_[A-Z_]+)/.exec(p.error) || [])[1] || 'PUBLISH_ERROR', message: p.error } : null }, p.id, p.user_id || OWNER_ID);
     out.push(p);
   }
   return out;
 }
 
 // ---- Data feedback loop (moat stage 4): metrics snapshots + daily report ----
-async function ensureMetricsTable(env) {
-  if (!env.DB) return;
-  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS post_metrics (
-    id TEXT PRIMARY KEY, post_id TEXT NOT NULL, platform TEXT NOT NULL,
-    likes INTEGER NOT NULL DEFAULT 0, reposts INTEGER NOT NULL DEFAULT 0,
-    replies INTEGER NOT NULL DEFAULT 0, quotes INTEGER NOT NULL DEFAULT 0,
-    fetched_at TEXT NOT NULL)`).run();
-  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_post_metrics_post ON post_metrics(post_id, fetched_at)').run();
-}
+async function ensureMetricsTable(env) { await ensureSchema(env); }
 async function saveMetric(env, m) {
   if (!env.DB) { memory.metrics.push(m); return m; }
   await ensureMetricsTable(env);
@@ -678,26 +996,32 @@ async function saveMetric(env, m) {
     .bind(m.id, m.post_id, m.platform, m.likes, m.reposts, m.replies, m.quotes, m.fetched_at).run();
   return m;
 }
-async function latestMetrics(env) {
+async function latestMetrics(env, userId = null) {
   const map = {};
   let rows;
-  if (!env.DB) rows = memory.metrics;
-  else {
+  if (!env.DB) {
+    const owned = new Set(memory.posts.filter(p => !userId || (p.user_id || OWNER_ID) === userId).map(p => p.id));
+    rows = memory.metrics.filter(m => owned.has(m.post_id));
+  } else {
     await ensureMetricsTable(env);
-    rows = (await env.DB.prepare('SELECT * FROM post_metrics ORDER BY fetched_at ASC').all()).results;
+    rows = userId
+      ? (await env.DB.prepare('SELECT m.* FROM post_metrics m JOIN posts p ON p.id=m.post_id WHERE p.user_id=? ORDER BY m.fetched_at ASC').bind(userId).all()).results
+      : (await env.DB.prepare('SELECT * FROM post_metrics ORDER BY fetched_at ASC').all()).results;
   }
   for (const r of rows) map[r.post_id] = r; // ascending order: last write is latest snapshot
   return map;
 }
-function externalUrl(env, p) {
+async function externalUrl(env, p) {
   const m = String(p.external_id || '').match(/^at:\/\/([^/]+)\/app\.bsky\.feed\.post\/([^/]+)$/);
   if (!m) return null;
-  return 'https://bsky.app/profile/' + (env.BLUESKY_HANDLE || m[1]) + '/post/' + m[2];
+  const conn = await getChannelConnection(env, p.user_id || OWNER_ID, 'bluesky').catch(() => null);
+  const handle = conn ? conn.handle : (p.user_id || OWNER_ID) === OWNER_ID ? env.BLUESKY_HANDLE : null;
+  return 'https://bsky.app/profile/' + (handle || m[1]) + '/post/' + m[2];
 }
 const engagement = m => m ? (m.likes || 0) + (m.reposts || 0) + (m.replies || 0) + (m.quotes || 0) : 0;
 
-async function collectMetrics(env) {
-  const posts = (await listPosts(env)).filter(p => p.status === 'published' && String(p.external_id || '').startsWith('at://'));
+async function collectMetrics(env, userId = null) {
+  const posts = (await listPosts(env, userId)).filter(p => p.status === 'published' && String(p.external_id || '').startsWith('at://'));
   const results = [];
   for (let i = 0; i < posts.length; i += 25) {
     const chunk = posts.slice(i, i + 25);
@@ -725,24 +1049,25 @@ async function collectMetrics(env) {
     }
   }
   const updated = results.filter(r => r.ok).length;
-  await log(env, 'metrics_collected', { checked: posts.length, updated });
+  if (userId) await log(env, 'metrics_collected', { checked: posts.length, updated }, null, userId);
   return { collected_at: now(), checked: posts.length, updated, results };
 }
 
-async function dailyReport(env) {
-  const posts = await listPosts(env);
-  const metrics = await latestMetrics(env);
+async function dailyReport(env, userId = OWNER_ID) {
+  const posts = await listPosts(env, userId);
+  const metrics = await latestMetrics(env, userId);
   const nowMs = Date.now();
   const dayAgo = new Date(nowMs - 86400e3).toISOString();
   const dayAhead = new Date(nowMs + 86400e3).toISOString();
   const counts = { pending_approval: 0, scheduled: 0, publishing: 0, published: 0, ready: 0, failed: 0, rejected: 0 };
   for (const p of posts) if (p.status in counts) counts[p.status]++;
+  const urlByPost = {}; for (const p of posts) urlByPost[p.id] = await externalUrl(env, p);
   const withMetrics = p => {
     const m = metrics[p.id] || null;
     return {
       id: p.id, title: p.title, status: p.status, channels: p.channels,
       scheduled_at: p.scheduled_at, published_at: p.published_at || null,
-      external_id: p.external_id || null, external_url: externalUrl(env, p),
+      external_id: p.external_id || null, external_url: urlByPost[p.id] || null,
       media_ids: parseMediaIds(p.media_ids), media_urls: parseMediaIds(p.media_ids).map(id => '/api/media/' + id),
       metrics: m ? { likes: m.likes, reposts: m.reposts, replies: m.replies, quotes: m.quotes, engagement: engagement(m), fetched_at: m.fetched_at } : null
     };
@@ -808,7 +1133,8 @@ const TOOLS = [
   { name: 'collect_metrics', description: 'Collect fresh engagement metrics (likes/reposts/replies/quotes) for published Bluesky posts now', inputSchema: { type: 'object', properties: {} } }
 ];
 
-async function mcp(env, body) {
+async function mcp(env, body, user) {
+  const userId = user.id;
   const { id, method, params } = body || {};
   const reply = result => json({ jsonrpc: '2.0', id: id ?? null, result });
   if (typeof method === 'string' && method.startsWith('notifications/')) return new Response(null, { status: 202 });
@@ -817,17 +1143,17 @@ async function mcp(env, body) {
   if (method === 'tools/call') {
     const { name, arguments: args = {} } = params || {};
     let result;
-    if (name === 'create_post') result = await createPost(env, args, 'mcp');
-    else if (name === 'list_queue') result = await listPosts(env);
-    else if (name === 'reschedule_post') result = (await reschedule(env, args.id, args.scheduled_at)) || { error: 'not found' };
-    else if (name === 'update_post') result = (await updatePost(env, args.id, args, 'mcp')) || { error: 'not found' };
-    else if (name === 'delete_post') result = (await deletePost(env, args.id)) || { error: 'not found' };
-    else if (name === 'publish_due') result = await publishDue(env);
-    else if (name === 'get_logs') result = await listLogs(env);
-    else if (name === 'get_post_status') { const p = await getPost(env, args.id); result = p ? { id: p.id, status: p.status, scheduled_at: p.scheduled_at, external_id: p.external_id, error: p.error, reject_reason: p.reject_reason, media_ids: p.media_ids, media_urls: p.media_urls } : { error: 'not found' }; }
-    else if (name === 'get_receipt') result = (await postReceipt(env, args.id)) || { error: 'not found' };
-    else if (name === 'get_daily_report') result = await dailyReport(env);
-    else if (name === 'collect_metrics') result = await collectMetrics(env);
+    if (name === 'create_post') result = await createPost(env, args, 'mcp', userId);
+    else if (name === 'list_queue') result = await listPosts(env, userId);
+    else if (name === 'reschedule_post') result = (await reschedule(env, args.id, args.scheduled_at, userId)) || { error: 'not found' };
+    else if (name === 'update_post') result = (await updatePost(env, args.id, args, 'mcp', userId)) || { error: 'not found' };
+    else if (name === 'delete_post') result = (await deletePost(env, args.id, userId)) || { error: 'not found' };
+    else if (name === 'publish_due') result = await publishDue(env, userId);
+    else if (name === 'get_logs') result = await listLogs(env, userId);
+    else if (name === 'get_post_status') { const p = await getPost(env, args.id, userId); result = p ? { id: p.id, status: p.status, scheduled_at: p.scheduled_at, external_id: p.external_id, error: p.error, reject_reason: p.reject_reason, media_ids: p.media_ids, media_urls: p.media_urls } : { error: 'not found' }; }
+    else if (name === 'get_receipt') result = (await postReceipt(env, args.id, userId)) || { error: 'not found' };
+    else if (name === 'get_daily_report') result = await dailyReport(env, userId);
+    else if (name === 'collect_metrics') result = await collectMetrics(env, userId);
     else return json({ jsonrpc: '2.0', id: id ?? null, error: { code: -32602, message: 'Unknown tool ' + name } });
     return reply({ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] });
   }
@@ -843,11 +1169,12 @@ function computeScore(expectedViews, difficulty, sourceType, expiresAt, nowSec) 
   if (sourceType === 'hot' && expiresAt && nowSec > expiresAt) base *= 0.55;
   return Math.max(1, Math.min(99, Math.round(base)));
 }
-async function legacyRoutes(request, env, url) {
+async function legacyRoutes(request, env, url, user) {
   const path = url.pathname;
   const isLegacy = path === '/api/bootstrap' || path === '/api/ideas/rescore' || path === '/api/schedules'
     || path === '/api/insights/loopback' || /^\/api\/(assets|contents|schedules)\/[^/]+\/(to-idea|render|fallback-export)$/.test(path);
   if (!isLegacy) return null;
+  if (!user || user.id !== OWNER_ID) return json({ error: 'not found' }, 404); // legacy pipeline is owner-only
   if (!env.DB) return json({ error: 'D1 binding DB not configured' }, 503);
   const userId = request.headers.get('X-User-Id') || 'user_derek';
   const nowSec = Math.floor(Date.now() / 1000);
@@ -962,41 +1289,85 @@ export default {
         return fileRes || json({ error: 'media not found' }, 404);
       } catch (e) { return json({ error: String(e.message || e) }, e.status || 500); }
     }
-    if (!authorized(req, env)) return json({ error: 'unauthorized' }, 401);
     try {
-    if (url.pathname === '/api/media/url' && req.method === 'POST') return json(await registerUrlMedia(env, await req.json().catch(() => ({}))), 201);
-    if (url.pathname === '/api/media' && req.method === 'POST') return json(await uploadMedia(env, req), 201);
-    if (url.pathname === '/api/media' && req.method === 'GET') return json(await listMedia(env));
+    // Public auth endpoints (registration open, early access).
+    if (url.pathname === '/api/auth/register' && req.method === 'POST') {
+      return json(await registerUser(env, await req.json().catch(() => ({}))), 201);
+    }
+    if (url.pathname === '/api/auth/login' && req.method === 'POST') {
+      return json(await loginUser(env, await req.json().catch(() => ({}))));
+    }
+    const user = await resolveUser(req, env);
+    if (!user) return json({ error: 'unauthorized' }, 401);
+    const userId = user.id;
+    if (url.pathname === '/api/auth/me' && req.method === 'GET') {
+      return json({ user: { id: user.id, email: user.email || null }, auth_type: user.auth_type });
+    }
+    if (url.pathname === '/api/auth/logout' && req.method === 'POST') {
+      return json(await logoutSession(env, user));
+    }
+    if (url.pathname === '/api/keys' && req.method === 'GET') {
+      requireSession(user); return json(await listApiKeys(env, userId));
+    }
+    if (url.pathname === '/api/keys' && req.method === 'POST') {
+      requireSession(user);
+      const body = await req.json().catch(() => ({}));
+      const created = await createApiKey(env, userId, body.name);
+      return json({ api_key: created.key, key: created.record }, 201);
+    }
+    const keyRoute = url.pathname.match(/^\/api\/keys\/([^/]+)$/);
+    if (keyRoute && req.method === 'DELETE') {
+      requireSession(user);
+      const out = await revokeApiKey(env, userId, keyRoute[1]);
+      return out ? json({ ok: true, key: out }) : json({ error: 'not found' }, 404);
+    }
+    if (url.pathname === '/api/channels' && req.method === 'GET') {
+      return json(await listChannels(env, userId));
+    }
+    if (url.pathname === '/api/channels/bluesky' && req.method === 'POST') {
+      requireSession(user);
+      return json(await connectBluesky(env, userId, await req.json().catch(() => ({}))), 201);
+    }
+    const channelRoute = url.pathname.match(/^\/api\/channels\/([^/]+)$/);
+    if (channelRoute && req.method === 'DELETE') {
+      requireSession(user);
+      const out = await disconnectChannel(env, userId, channelRoute[1]);
+      return out ? json(out) : json({ error: 'not found' }, 404);
+    }
+    if (url.pathname === '/api/media/url' && req.method === 'POST') return json(await registerUrlMedia(env, await req.json().catch(() => ({})), userId), 201);
+    if (url.pathname === '/api/media' && req.method === 'POST') return json(await uploadMedia(env, req, userId), 201);
+    if (url.pathname === '/api/media' && req.method === 'GET') return json(await listMedia(env, userId));
     if (mediaFile && req.method === 'DELETE') {
-      return (await deleteMedia(env, mediaFile[1])) ? json({ ok: true }) : json({ error: 'media not found' }, 404);
+      return (await deleteMedia(env, mediaFile[1], userId)) ? json({ ok: true }) : json({ error: 'media not found' }, 404);
     }
-    if (url.pathname === '/mcp' && req.method === 'POST') return await mcp(env, await req.json().catch(() => ({})));
-    if (url.pathname === '/api/posts' && req.method === 'GET') return json(await listPosts(env));
-    if (url.pathname === '/api/posts' && req.method === 'POST') return json(await createPost(env, await req.json().catch(() => ({}))), 201);
-    if (url.pathname === '/api/logs' && req.method === 'GET') return json(await listLogs(env));
-    if (url.pathname === '/api/settings' && req.method === 'GET') return json(await settingsResponse(env));
+    if (url.pathname === '/mcp' && req.method === 'POST') return await mcp(env, await req.json().catch(() => ({})), user);
+    if (url.pathname === '/api/posts' && req.method === 'GET') return json(await listPosts(env, userId));
+    if (url.pathname === '/api/posts' && req.method === 'POST') return json(await createPost(env, await req.json().catch(() => ({})), 'api', userId), 201);
+    if (url.pathname === '/api/logs' && req.method === 'GET') return json(await listLogs(env, userId));
+    if (url.pathname === '/api/settings' && req.method === 'GET') return json(await settingsResponse(env, userId));
     if (url.pathname === '/api/settings' && req.method === 'PUT') {
-      await updateSettings(env, await req.json().catch(() => ({})));
-      return json(await settingsResponse(env));
+      await updateSettings(env, await req.json().catch(() => ({})), userId);
+      return json(await settingsResponse(env, userId));
     }
-    if (url.pathname === '/api/publish-due' && req.method === 'POST') return json(await publishDue(env));
-    if (url.pathname === '/api/metrics/collect' && req.method === 'POST') return json(await collectMetrics(env));
-    if (url.pathname === '/api/report/daily' && req.method === 'GET') return json(await dailyReport(env));
+    if (url.pathname === '/api/publish-due' && req.method === 'POST') return json(await publishDue(env, userId));
+    if (url.pathname === '/api/metrics/collect' && req.method === 'POST') return json(await collectMetrics(env, userId));
+    if (url.pathname === '/api/report/daily' && req.method === 'GET') return json(await dailyReport(env, userId));
     const act = url.pathname.match(/^\/api\/posts\/([^/]+)\/(approve|reject|receipt)$/);
     if (act && act[2] === 'receipt' && req.method === 'GET') {
-      const r = await postReceipt(env, act[1]);
+      const r = await postReceipt(env, act[1], userId);
       return r ? json(r) : json({ error: 'not found' }, 404);
     }
     if (act && act[2] === 'approve' && req.method === 'POST') {
-      const p = await approvePost(env, act[1]);
+      const p = await approvePost(env, act[1], userId);
       return p ? json(p) : json({ error: 'not found' }, 404);
     }
     if (act && act[2] === 'reject' && req.method === 'POST') {
       const body = await req.json().catch(() => ({}));
-      const p = await rejectPost(env, act[1], body.reason);
+      const p = await rejectPost(env, act[1], body.reason, userId);
       return p ? json(p) : json({ error: 'not found' }, 404);
     }
     if (url.pathname === '/api/cron/run' && req.method === 'POST') {
+      if (userId !== OWNER_ID) return json({ error: 'not found' }, 404);
       const mode = url.searchParams.get('mode') || 'all';
       const nowSec = Math.floor(Date.now() / 1000);
       const out = {};
@@ -1006,17 +1377,17 @@ export default {
       if (mode === 'all' || mode === 'metrics') out.metrics = await collectMetrics(env);
       return json(out);
     }
-    const legacy = await legacyRoutes(req, env, url);
+    const legacy = await legacyRoutes(req, env, url, user);
     if (legacy) return legacy;
     const m = url.pathname.match(/^\/api\/posts\/([^/]+)$/);
     if (m && req.method === 'PATCH') {
       const body = await req.json().catch(() => ({}));
-      const p = await updatePost(env, m[1], body, body.source || 'api');
+      const p = await updatePost(env, m[1], body, body.source || 'api', userId);
       return p ? json(p) : json({ error: 'not found' }, 404);
     }
-    if (m && req.method === 'GET') { const p = await getPost(env, m[1]); return p ? json(p) : json({ error: 'not found' }, 404); }
+    if (m && req.method === 'GET') { const p = await getPost(env, m[1], userId); return p ? json(p) : json({ error: 'not found' }, 404); }
     if (m && req.method === 'DELETE') {
-      const out = await deletePost(env, m[1]);
+      const out = await deletePost(env, m[1], userId);
       return out ? json(out) : json({ error: 'not found' }, 404);
     }
     return json({ error: 'not found' }, 404);

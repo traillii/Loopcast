@@ -97,7 +97,11 @@ input[type=checkbox]{accent-color:var(--color-primary);width:16px;height:16px;cu
 #reportBody .queue-item,#tab-report .queue-item{border-color:var(--color-border);border-left:3px solid var(--color-primary);background:var(--color-card)}
 .queue-item p{margin:6px 0;line-height:1.55}
 label{font-weight:650;font-size:14px;display:block;margin:14px 0 6px;color:var(--color-navy)}
-input[type=text],input[type=password],input[type=number],input[type=url],input[type=datetime-local],textarea,select{width:100%}
+input[type=text],input[type=password],input[type=email],input[type=number],input[type=url],input[type=datetime-local],textarea,select{width:100%}
+.auth-tabs{display:flex;gap:4px;flex-wrap:wrap;margin:12px 0}.auth-tabs button.active{background:var(--color-navy);color:#fff}
+.key-once{border:1px solid #FDE68A;background:var(--color-accent-soft);border-radius:14px;padding:16px;margin-top:14px}
+.key-row{display:flex;gap:10px;align-items:center;justify-content:space-between;border-bottom:1px solid #EDF1F6;padding:10px 0;flex-wrap:wrap}
+pre.config{background:var(--color-navy);color:#DBEAFE;border-radius:14px;padding:16px;overflow:auto;font-size:13px;line-height:1.6}
 textarea{min-height:96px;resize:vertical;line-height:1.55}
 .checks{display:flex;gap:10px;flex-wrap:wrap}
 .checks label{display:flex;gap:7px;align-items:center;margin:0;font-weight:600;color:var(--color-foreground);border:1px solid var(--color-border);border-radius:var(--radius-full);padding:7px 13px;background:#FBFCFE;cursor:pointer;transition:border-color var(--transition),background var(--transition)}
@@ -134,11 +138,30 @@ code{background:var(--color-muted);color:var(--color-navy);padding:2px 7px;borde
 
 <section class="panel" id="loginPanel">
 <h2 id="loginTitle">Connect to your hub</h2>
-<p class="sub" id="loginHint">Enter your Loopcast API key. It is kept only in this browser session (sessionStorage) and sent as the <code>x-api-key</code> header.</p>
+<p class="sub" id="loginHint">Create a free early-access account to get your own API key, log in, or connect with an existing API key. Credentials are kept only in this browser session (sessionStorage).</p>
+<div class="auth-tabs" id="authTabs">
+<button data-auth="login" class="active">Log in</button>
+<button data-auth="register">Register</button>
+<button data-auth="apikey">API key</button>
+</div>
+<div id="authForm">
+<label for="emailInput">Email</label>
+<input type="email" id="emailInput" placeholder="you@example.com" autocomplete="email">
+<label for="passwordInput">Password</label>
+<input type="password" id="passwordInput" placeholder="At least 8 characters" autocomplete="current-password">
+<div class="bar"><button class="primary" id="authSubmitBtn">Log in</button></div>
+</div>
+<div id="keyForm" style="display:none">
 <div class="row">
-<input type="password" id="keyInput" placeholder="Loopcast API key" autocomplete="off" style="flex:1;min-width:220px">
+<input type="password" id="keyInput" placeholder="Loopcast API key (lc_live_… or legacy owner key)" autocomplete="off" style="flex:1;min-width:220px">
 <button class="primary" id="connectBtn">Connect</button>
-<button id="disconnectBtn" style="display:none">Disconnect</button>
+</div>
+</div>
+<div class="bar"><button id="disconnectBtn" style="display:none">Disconnect</button></div>
+<div class="key-once" id="newKeyPanel" style="display:none">
+<h3 style="margin:0 0 6px">Your API key — copy it now</h3>
+<p class="sub">This is the only time the full key is shown. Store it in your agent config; you can create or revoke keys later in Connect agent.</p>
+<div class="row"><code id="newKeyValue" style="flex:1"></code><button class="primary" id="copyNewKeyBtn">Copy key</button></div>
 </div>
 <div id="loginError"></div>
 </section>
@@ -239,7 +262,16 @@ code{background:var(--color-muted);color:var(--color-navy);padding:2px 7px;borde
 <div class="bar"><button class="primary" id="saveSettingsBtn">Save settings</button><span id="settingsMsg"></span></div>
 <p class="sub">Saved in your hub database and applied immediately to new posts from your agent, the API and this console.</p>
 </div>
-<div class="panel"><h2>Platform connections</h2><div id="platformList"><p class="empty">Connect with your API key to see platform status.</p></div></div>
+<div class="panel"><h2>Platform connections</h2><div id="platformList"><p class="empty">Log in to see platform status.</p></div>
+<h3>Connect Bluesky</h3>
+<p class="sub">Use a Bluesky <b>app password</b> (Bluesky Settings → Privacy and security → App Passwords), never your main password. It is verified, then stored encrypted and used only to publish your posts.</p>
+<label for="bskyHandle">Bluesky handle</label>
+<input type="text" id="bskyHandle" placeholder="you.bsky.social" autocomplete="off">
+<label for="bskyAppPassword">Bluesky app password</label>
+<input type="password" id="bskyAppPassword" placeholder="xxxx-xxxx-xxxx-xxxx" autocomplete="off">
+<div class="bar"><button class="primary" id="bskyConnectBtn">Connect Bluesky</button>
+<button class="danger" id="bskyDisconnectBtn">Disconnect Bluesky</button><span id="bskyMsg"></span></div>
+</div>
 </section>
 
 <section id="tab-connect" style="display:none">
@@ -247,6 +279,17 @@ code{background:var(--color-muted);color:var(--color-navy);padding:2px 7px;borde
 <p>MCP endpoint: <code id="mcpEndpoint"></code> <button data-copy="mcpEndpoint">Copy</button></p>
 <p>REST create post: <code id="restEndpoint"></code> <button data-copy="restEndpoint">Copy</button></p>
 <p>Auth header: <code>x-api-key: YOUR_API_KEY</code></p>
+<h3>Your API keys</h3>
+<p class="sub">Keys are shown in full only once, when created. Paste a key into your agent config below; revoke any key you no longer use. Managing keys requires a logged-in session (not an API key).</p>
+<div id="keyList"><p class="empty">Log in to manage API keys.</p></div>
+<div class="row" style="margin-top:10px">
+<input type="text" id="newKeyName" placeholder="Key name (e.g. Claude Code)" style="flex:1;min-width:200px">
+<button class="primary" id="createKeyBtn">Create API key</button>
+</div>
+<div id="keyMsg" class="sub"></div>
+<h3>MCP config for your agent</h3>
+<pre class="config" id="mcpConfig"></pre>
+<div class="bar"><button data-copy="mcpConfig">Copy MCP config</button></div>
 <p class="sub">Images: register an external URL first (preferred): <code>POST /api/media/url</code> with <code>{"url":"https://…","alt":"…"}</code> — Loopcast stores only the link. Or upload to KV fallback: <code>POST /api/media</code> (multipart file, same key). Then create the post with <code>media_ids</code>. MCP tools: create_post, list_queue, reschedule_post, update_post, delete_post, publish_due, get_logs, get_post_status, get_receipt, get_daily_report, collect_metrics. Your agent submits content, you approve it here, Loopcast publishes at the scheduled time and your agent reads the receipt back.</p>
 </div>
 </section>
@@ -290,34 +333,71 @@ var addedUrlMedia=[];
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
 function $(id){return document.getElementById(id)}
 function key(){return sessionStorage.getItem('loopcast_key')||''}
+function sessionToken(){return sessionStorage.getItem('loopcast_session')||''}
+var authMode='login';
+function setAuthMode(mode){
+ authMode=mode;
+ document.querySelectorAll('#authTabs button').forEach(function(b){b.classList.toggle('active',b.dataset.auth===mode)});
+ $('authForm').style.display=mode==='apikey'?'none':'';
+ $('keyForm').style.display=mode==='apikey'?'':'none';
+ $('authSubmitBtn').textContent=mode==='register'?'Create account & get API key':'Log in';
+ $('passwordInput').autocomplete=mode==='register'?'new-password':'current-password';
+}
 function setMsg(t){$('msg').textContent=t||''}
 async function api(path,opts){
- opts=opts||{};opts.headers=Object.assign({},opts.headers||{},{'x-api-key':key()});
+ opts=opts||{};
+ var authHeaders=sessionToken()?{'authorization':'Bearer '+sessionToken()}:{'x-api-key':key()};
+ opts.headers=Object.assign({},opts.headers||{},authHeaders);
  var r=await fetch(path,opts);
- if(r.status===401){sessionStorage.removeItem('loopcast_key');showLogin('API key rejected (401). Check the key and connect again.');throw new Error('unauthorized')}
+ if(r.status===401){sessionStorage.removeItem('loopcast_key');sessionStorage.removeItem('loopcast_session');showLogin('Session or API key rejected (401). Log in or connect again.');throw new Error('unauthorized')}
  if(!r.ok){var b=await r.json().catch(function(){return{}});throw new Error(b.error||('request failed '+r.status))}
  return r;
 }
 function showLogin(err){
  $('loginTitle').textContent='Connect to your hub';
- $('keyInput').style.display='';$('connectBtn').style.display='';$('disconnectBtn').style.display='none';
+ $('loginHint').textContent='Create a free early-access account to get your own API key, log in, or connect with an existing API key.';
+ $('authTabs').style.display='';setAuthMode(authMode);
+ $('disconnectBtn').style.display='none';
  $('loginError').textContent=err||'';
 }
-function showConnected(){
- $('loginTitle').textContent='Connected';
- $('loginHint').textContent='Your API key is stored for this browser session only.';
- $('keyInput').style.display='none';$('connectBtn').style.display='none';$('disconnectBtn').style.display='';
+function showConnected(label){
+ $('loginTitle').textContent='Connected'+(label?' — '+label:'');
+ $('loginHint').textContent='Your session is stored for this browser session only. Your agent uses its own API key.';
+ $('authTabs').style.display='none';$('authForm').style.display='none';$('keyForm').style.display='none';
+ $('disconnectBtn').style.display='';
  $('loginError').textContent='';
+}
+function showNewKey(apiKey){
+ $('newKeyValue').textContent=apiKey;
+ $('newKeyPanel').style.display='';
+}
+async function authSubmit(){
+ var email=$('emailInput').value.trim(),password=$('passwordInput').value;
+ if(!email||!password){$('loginError').textContent='Enter email and password.';return}
+ try{
+  var path=authMode==='register'?'/api/auth/register':'/api/auth/login';
+  var r=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email:email,password:password})});
+  var body=await r.json().catch(function(){return{}});
+  if(!r.ok)throw new Error(body.error||('request failed '+r.status));
+  sessionStorage.setItem('loopcast_session',body.token);
+  sessionStorage.removeItem('loopcast_key');
+  $('passwordInput').value='';
+  if(body.api_key)showNewKey(body.api_key);
+  await loadAll();showConnected(body.user&&body.user.email);
+  setMsg(authMode==='register'?'Account created. Copy your API key above, then connect your agent.':'Logged in.');
+ }catch(e){$('loginError').textContent=String(e.message||e)}
 }
 async function connect(){
  var k=$('keyInput').value.trim();
  if(!k){$('loginError').textContent='Enter your API key first.';return}
- sessionStorage.setItem('loopcast_key',k);
- try{await loadAll();showConnected();setMsg('Connected.')}
+ sessionStorage.setItem('loopcast_key',k);sessionStorage.removeItem('loopcast_session');
+ try{await loadAll();showConnected('API key');setMsg('Connected.')}
  catch(e){if(e.message!=='unauthorized')$('loginError').textContent=String(e.message||e)}
 }
-function disconnect(){
- sessionStorage.removeItem('loopcast_key');posts=[];
+async function disconnect(){
+ if(sessionToken()){try{await api('/api/auth/logout',{method:'POST'})}catch(e){}}
+ sessionStorage.removeItem('loopcast_key');sessionStorage.removeItem('loopcast_session');posts=[];
+ $('newKeyPanel').style.display='none';
  renderCalendar();renderApproval();renderStats();
  $('logs').textContent='Connect with your API key to load logs.';
  $('mediaLibrary').innerHTML='<p class="empty">Connect with your API key to load media.</p>';
@@ -332,6 +412,8 @@ async function loadAll(){
  await loadSettings();
  await loadMedia();
  await loadReport();
+ await loadKeys();
+ await loadChannels();
 }
 function renderStats(){
  var n=function(s){return posts.filter(function(p){return p.status===s}).length};
@@ -601,6 +683,69 @@ async function uploadMediaFiles(files,alt){
  }
  return ids;
 }
+async function loadKeys(){
+ var list=$('keyList');
+ try{
+  var keys=await (await api('/api/keys')).json();
+  list.innerHTML='';
+  if(!keys.length){list.innerHTML='<p class="empty">No API keys yet. Create one below.</p>';return}
+  keys.forEach(function(k){
+   var row=document.createElement('div');row.className='key-row';
+   var info=document.createElement('span');
+   info.innerHTML='<b>'+esc(k.name||'API key')+'</b> <code>'+esc(k.prefix)+'…</code> <span class="sub">created '+esc(new Date(k.created_at).toLocaleDateString())
+    +(k.last_used_at?' · last used '+esc(new Date(k.last_used_at).toLocaleString()):' · never used')
+    +(k.revoked_at?' · <span style="color:#dc2626">revoked</span>':'')+'</span>';
+   row.appendChild(info);
+   if(!k.revoked_at){
+    var revoke=document.createElement('button');revoke.className='danger';revoke.textContent='Revoke';
+    revoke.addEventListener('click',async function(){
+     if(!confirm('Revoke this API key? Agents using it will stop working.'))return;
+     try{await api('/api/keys/'+k.id,{method:'DELETE'});$('keyMsg').textContent='Key revoked.';await loadKeys()}
+     catch(e){$('keyMsg').textContent=String(e.message||e)}
+    });
+    row.appendChild(revoke);
+   }
+   list.appendChild(row);
+  });
+ }catch(e){
+  list.innerHTML='<p class="empty">'+esc(String(e.message||e))+'</p>';
+ }
+}
+async function createKey(){
+ try{
+  var out=await (await api('/api/keys',{method:'POST',headers:{'content-type':'application/json'},
+   body:JSON.stringify({name:$('newKeyName').value.trim()||'Default'})})).json();
+  showNewKey(out.api_key);
+  $('keyMsg').textContent='New key created — copy it from the panel at the top; it will not be shown again.';
+  $('newKeyName').value='';
+  await loadKeys();
+  window.scrollTo({top:0,behavior:'smooth'});
+ }catch(e){$('keyMsg').textContent=String(e.message||e)}
+}
+async function loadChannels(){
+ try{
+  var channels=await (await api('/api/channels')).json();
+  var bsky=channels.find(function(c){return c.platform==='bluesky'});
+  if(bsky){$('bskyHandle').value=bsky.handle;$('bskyMsg').textContent='Connected as '+bsky.handle+(bsky.source==='env'?' (owner env connection)':'')+'.'}
+ }catch(e){}
+}
+async function connectBluesky(){
+ try{
+  var out=await (await api('/api/channels/bluesky',{method:'POST',headers:{'content-type':'application/json'},
+   body:JSON.stringify({handle:$('bskyHandle').value.trim(),app_password:$('bskyAppPassword').value})})).json();
+  $('bskyAppPassword').value='';
+  $('bskyMsg').textContent='Connected as '+out.handle+'.';
+  await loadSettings();
+ }catch(e){$('bskyMsg').textContent=String(e.message||e)}
+}
+async function disconnectBluesky(){
+ if(!confirm('Disconnect Bluesky? Scheduled posts will wait until you reconnect.'))return;
+ try{
+  await api('/api/channels/bluesky',{method:'DELETE'});
+  $('bskyMsg').textContent='Disconnected.';
+  await loadSettings();
+ }catch(e){$('bskyMsg').textContent=String(e.message||e)}
+}
 async function loadSettings(){
  var s=await (await api('/api/settings')).json();
  $('approvalMode').value=s.approval_mode;
@@ -639,6 +784,18 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
   setMsg('Copied: '+t);
  });
 });
+document.querySelectorAll('#authTabs button').forEach(function(b){
+ b.addEventListener('click',function(){setAuthMode(b.dataset.auth)});
+});
+$('authSubmitBtn').addEventListener('click',authSubmit);
+$('passwordInput').addEventListener('keydown',function(e){if(e.key==='Enter')authSubmit()});
+$('copyNewKeyBtn').addEventListener('click',function(){
+ if(navigator.clipboard)navigator.clipboard.writeText($('newKeyValue').textContent);
+ setMsg('API key copied.');
+});
+$('createKeyBtn').addEventListener('click',createKey);
+$('bskyConnectBtn').addEventListener('click',connectBluesky);
+$('bskyDisconnectBtn').addEventListener('click',disconnectBluesky);
 $('connectBtn').addEventListener('click',connect);
 $('keyInput').addEventListener('keydown',function(e){if(e.key==='Enter')connect()});
 $('disconnectBtn').addEventListener('click',disconnect);
@@ -689,11 +846,13 @@ $('reportRefreshBtn').addEventListener('click',function(){loadReport().catch(fun
 (function init(){
  $('mcpEndpoint').textContent=location.origin+'/mcp';
  $('restEndpoint').textContent='POST '+location.origin+'/api/posts';
+ $('mcpConfig').textContent=JSON.stringify({mcpServers:{loopcast:{url:location.origin+'/mcp',headers:{'x-api-key':'YOUR_API_KEY'}}}},null,2);
+ setAuthMode('login');
  var d=new Date(Date.now()+3600e3);
  d.setMinutes(d.getMinutes()-d.getTimezoneOffset());
  $('postWhen').value=d.toISOString().slice(0,16);
  renderCalendar();renderStats();
- if(key()){loadAll().then(showConnected).catch(function(){})}
+ if(sessionToken()||key()){loadAll().then(function(){showConnected(sessionToken()?'':'API key')}).catch(function(){})}
  else showLogin('');
 })();
 </script></body></html>`;
