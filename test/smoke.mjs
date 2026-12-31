@@ -58,6 +58,30 @@ const capped = { API_KEY: 'test-key', DAILY_POST_CAP: '1' };
 const over = await call('/api/posts', { method: 'POST', headers: H, body: JSON.stringify({ body: 'one too many', source: 'agent' }) }, capped);
 assert(over.status === 429, 'daily cap 429, got ' + over.status);
 
+// settings: defaults from env, platform status, auth, validation
+assert((await call('/api/settings')).status === 401, 'settings unauthorized without key');
+const s0 = await call('/api/settings', { headers: H });
+assert(s0.status === 200 && s0.body.approval_mode === 'review' && s0.body.daily_post_cap === 20, 'settings defaults');
+assert(Array.isArray(s0.body.platforms) && s0.body.platforms.find(p => p.id === 'bluesky').connected === false
+  && s0.body.platforms.find(p => p.id === 'threads').connected === false, 'platform status not connected');
+const sBsky = await call('/api/settings', { headers: H }, { API_KEY: 'test-key', BLUESKY_HANDLE: 'ma.bsky.social', BLUESKY_APP_PASSWORD: 'secret-value' });
+assert(sBsky.body.platforms.find(p => p.id === 'bluesky').connected === true
+  && !JSON.stringify(sBsky.body).includes('secret-value'), 'bluesky connected, secret not exposed');
+assert((await call('/api/settings', { method: 'PUT', headers: H, body: JSON.stringify({ approval_mode: 'yolo' }) })).status === 400, 'invalid approval_mode 400');
+assert((await call('/api/settings', { method: 'PUT', headers: H, body: JSON.stringify({ daily_post_cap: 0 }) })).status === 400, 'invalid cap 400');
+
+// settings override env policy: manual -> even ui posts wait for approval
+const s1 = await call('/api/settings', { method: 'PUT', headers: H, body: JSON.stringify({ approval_mode: 'manual' }) }, auto);
+assert(s1.body.approval_mode === 'manual', 'settings PUT approval_mode');
+const uiPost = await call('/api/posts', { method: 'POST', headers: H, body: JSON.stringify({ body: 'from console', source: 'ui' }) }, auto);
+assert(uiPost.body.status === 'pending_approval', 'manual setting overrides auto env for ui post');
+
+// settings cap override: cap=1 already exceeded today -> 429; restore after
+await call('/api/settings', { method: 'PUT', headers: H, body: JSON.stringify({ daily_post_cap: 1 }) });
+assert((await call('/api/posts', { method: 'POST', headers: H, body: JSON.stringify({ body: 'over settings cap', source: 'agent' }) })).status === 429, 'settings cap 429');
+const s2 = await call('/api/settings', { method: 'PUT', headers: H, body: JSON.stringify({ approval_mode: 'review', daily_post_cap: 100 }) });
+assert(s2.body.approval_mode === 'review' && s2.body.daily_post_cap === 100, 'settings restored');
+
 // MCP tools/list (7), get_post_status, get_receipt, notification 202
 const tools = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
 assert(tools.body.result.tools.length === 7, 'mcp 7 tools');
@@ -72,8 +96,17 @@ assert(notif.status === 202, 'mcp notification 202');
 assert((await call('/api/bootstrap', { headers: H })).status === 503, 'legacy 503 without DB');
 assert((await call('/api/nope', { headers: H })).status === 404, 'unknown 404');
 
-// UI carries key, escapes, has approve/reject
+// UI: in-page login (no prompt), calendar shell, stats, tabs, settings, create form
 const html = await (await worker.fetch(new Request('http://localhost/'), env, {})).text();
-assert(html.includes("sessionStorage.getItem('loopcast_key')") && html.includes('esc(p.title)') && html.includes('approvePost'), 'ui auth + escaping + approval');
+assert(!html.includes('prompt('), 'ui has no prompt() key flow');
+for (const marker of ['id="keyInput"', 'id="connectBtn"', 'id="disconnectBtn"', "sessionStorage.getItem('loopcast_key')",
+  'id="week"', 'No posts this day', 'id="statPending"', 'id="statScheduled"', 'id="statPublished"', 'id="statFailed"',
+  'data-tab="calendar"', 'data-tab="approval"', 'data-tab="create"', 'data-tab="logs"', 'data-tab="settings"', 'data-tab="connect"',
+  'Approval queue', 'id="approvalList"', 'Create post', 'id="postTitle"', 'id="postBody"', 'value="bluesky"', 'value="threads"', 'value="x"',
+  'id="postWhen"', 'Settings', 'id="approvalMode"', 'id="dailyCap"', 'id="saveSettingsBtn"', 'id="platformList"',
+  'Connect your agent', 'id="mcpEndpoint"', 'data-copy', 'esc(p.title)', 'approvePost', 'rejectPost', 'addEventListener']) {
+  assert(html.includes(marker), 'ui marker missing: ' + marker);
+}
+assert(!html.includes("onclick=\"approvePost(\\'"), 'ui approve onclick quoting bug fixed');
 
-console.log('smoke ok: fail-closed auth, approval flow, sensitive rule, daily cap, receipt, MCP x7, legacy guard, UI');
+console.log('smoke ok: fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, MCP x7, legacy guard, console UI');
