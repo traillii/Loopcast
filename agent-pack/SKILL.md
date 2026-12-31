@@ -39,6 +39,8 @@ by design).
 | `create_post` | `body` (required), `title`, `channels` (array, e.g. `["bluesky"]`), `scheduled_at` (ISO 8601 UTC) | The created post, including `id` and `status` |
 | `list_queue` | — | Scheduled and recent posts |
 | `reschedule_post` | `id`, `scheduled_at` (ISO 8601 UTC) | Updated post |
+| `update_post` | `id` (required), any of `title`, `body`, `channels`, `media_ids` (max 4, replaces images; `[]` removes them), `scheduled_at` | Updated post. Published posts cannot be edited; content edits to a scheduled post re-run approval and may return it to `pending_approval` |
+| `delete_post` | `id` | `{ok:true}`. Published posts cannot be deleted (receipts are kept) |
 | `publish_due` | — | Publishes all due posts now (connected channels only); normally the cron does this |
 | `get_logs` | — | Recent agent action logs |
 | `get_post_status` | `id` | One post's status: `pending_approval` / `scheduled` / `published` / `failed` / `rejected` |
@@ -57,7 +59,8 @@ If MCP is unavailable, use HTTP with the same key:
 
 - `POST /api/posts` — create (`title`, `body`, `channels`, `scheduled_at`, `source: "agent"`)
 - `GET /api/posts` — list queue
-- `PATCH /api/posts/:id` — reschedule (`scheduled_at`)
+- `PATCH /api/posts/:id` — edit any subset of `title`, `body`, `channels`, `media_ids`, `scheduled_at` (published → `409`; content edits may return a scheduled post to `pending_approval`)
+- `DELETE /api/posts/:id` — delete an unpublished post (published → `409`)
 - `POST /api/posts/:id/approve` / `POST /api/posts/:id/reject` (`{"reason": "..."}`) — human actions; do not approve your own posts unless the human explicitly tells you to
 - `GET /api/posts/:id/receipt` — lifecycle events
 - `GET /api/logs` — recent logs
