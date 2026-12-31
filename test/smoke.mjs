@@ -194,7 +194,7 @@ assert(up1.status === 201 && up1.body.id && up1.body.url === '/api/media/' + up1
   && up1.body.content_type === 'image/png' && up1.body.size === pngBytes.length
   && up1.body.alt === 'A tiny test chart' && up1.body.warnings.length === 0 && up1.body.bluesky_ready === true,
   'multipart kv upload: ' + JSON.stringify(up1.body));
-assert(kvstore.get('media/' + up1.body.id).metadata.content_type === 'image/png', 'kv metadata content_type stored');
+assert(kvstore.get('media/owner/' + up1.body.id).metadata.content_type === 'image/png', 'kv metadata content_type stored under owner namespace');
 // raw body upload
 const up2 = await call('/api/media', { method: 'POST', headers: { ...H, 'content-type': 'image/jpeg', 'x-filename': 'photo.jpg' }, body: new Uint8Array([255, 216, 255, 1]) }, mediaEnv);
 assert(up2.status === 201 && up2.body.filename === 'photo.jpg' && up2.body.source === 'kv', 'raw kv upload');
@@ -217,7 +217,7 @@ const mediaList = await call('/api/media', { headers: H }, mediaEnv);
 assert(mediaList.status === 200 && mediaList.body.length === 4 && mediaList.body.every(m => m.url && m.source)
   && mediaList.body.some(m => m.source === 'url') && mediaList.body.some(m => m.source === 'kv'), 'media list with sources: ' + JSON.stringify(mediaList.body.map(m => m.source)));
 assert((await call('/api/media/' + up2.body.id, { method: 'DELETE', headers: H }, mediaEnv)).status === 200, 'kv media delete');
-assert(!kvstore.has('media/' + up2.body.id), 'kv key removed on delete');
+assert(!kvstore.has('media/owner/' + up2.body.id), 'kv key removed on delete');
 assert((await worker.fetch(new Request('http://localhost/api/media/' + up2.body.id), mediaEnv, {})).status === 404, 'deleted kv media gone');
 assert((await call('/api/media/' + up2.body.id, { method: 'DELETE', headers: H }, mediaEnv)).status === 404, 'delete unknown media 404');
 // create post validation: unknown id, too many
@@ -341,6 +341,98 @@ assert((await call('/api/posts/' + delMe.body.id, { method: 'DELETE', headers: H
 const logsAfterDelete = await call('/api/logs', { headers: H });
 assert(logsAfterDelete.body.some(l => l.action === 'deleted' && l.post_id === delMe.body.id), 'deleted event logged');
 
+// multi-user accounts + API keys + isolation + per-user Bluesky
+const authEnv = { API_KEY: 'test-key', ENCRYPTION_KEY: 'test-encryption-secret', MEDIA_KV: mockKV };
+assert((await call('/api/auth/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'bad', password: 'longenough' }) }, authEnv)).status === 400, 'register bad email 400');
+assert((await call('/api/auth/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'alice@example.com', password: 'short' }) }, authEnv)).status === 400, 'register short password 400');
+const regA = await call('/api/auth/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'Alice@Example.com', password: 'alice-password' }) }, authEnv);
+assert(regA.status === 201 && regA.body.token.startsWith('sess_') && regA.body.api_key.startsWith('lc_live_')
+  && regA.body.api_key.length >= 40 && regA.body.key.prefix === regA.body.api_key.slice(0, 8)
+  && regA.body.user.email === 'alice@example.com' && regA.body.user.id !== 'owner', 'register alice + key once: ' + JSON.stringify(regA.body.user));
+assert((await call('/api/auth/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'alice@example.com', password: 'alice-password' }) }, authEnv)).status === 409, 'duplicate email 409');
+const regB = await call('/api/auth/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'bob@example.com', password: 'bob-password-1' }) }, authEnv);
+assert(regB.status === 201 && regB.body.api_key !== regA.body.api_key, 'register bob distinct key');
+const HA = { 'content-type': 'application/json', 'x-api-key': regA.body.api_key };
+const HB = { 'content-type': 'application/json', 'x-api-key': regB.body.api_key };
+const SA = { 'content-type': 'application/json', authorization: 'Bearer ' + regA.body.token };
+const SB = { 'content-type': 'application/json', authorization: 'Bearer ' + regB.body.token };
+// login / me / wrong password
+assert((await call('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'alice@example.com', password: 'wrong-password' }) }, authEnv)).status === 401, 'login wrong password 401');
+const loginA = await call('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'alice@example.com', password: 'alice-password' }) }, authEnv);
+assert(loginA.status === 200 && loginA.body.token.startsWith('sess_') && !loginA.body.api_key, 'login returns session only');
+const meA = await call('/api/auth/me', { headers: SA }, authEnv);
+assert(meA.status === 200 && meA.body.user.email === 'alice@example.com' && meA.body.auth_type === 'session', 'me via session');
+// key management: session only, list never shows full key, create + revoke
+assert((await call('/api/keys', { method: 'POST', headers: HA, body: JSON.stringify({ name: 'agent-minted' }) }, authEnv)).status === 403, 'api key cannot mint keys');
+const keysA = await call('/api/keys', { headers: SA }, authEnv);
+assert(keysA.status === 200 && keysA.body.length === 1 && keysA.body[0].prefix === regA.body.key.prefix
+  && !JSON.stringify(keysA.body).includes(regA.body.api_key), 'key list prefix only');
+const key2 = await call('/api/keys', { method: 'POST', headers: SA, body: JSON.stringify({ name: 'second agent' }) }, authEnv);
+assert(key2.status === 201 && key2.body.api_key.startsWith('lc_live_') && key2.body.key.name === 'second agent', 'create second key shown once');
+assert((await call('/api/posts', { headers: { 'x-api-key': key2.body.api_key } }, authEnv)).status === 200, 'second key authenticates');
+assert((await call('/api/keys/' + key2.body.key.id, { method: 'DELETE', headers: SB }, authEnv)).status === 404, 'bob cannot revoke alice key');
+assert((await call('/api/keys/' + key2.body.key.id, { method: 'DELETE', headers: SA }, authEnv)).status === 200, 'revoke second key');
+assert((await call('/api/posts', { headers: { 'x-api-key': key2.body.api_key } }, authEnv)).status === 401, 'revoked key rejected');
+// post isolation
+const postA = await call('/api/posts', { method: 'POST', headers: HA, body: JSON.stringify({ title: 'alice post', body: 'alice only', channels: ['bluesky'], scheduled_at: '2027-02-01T09:00:00.000Z', source: 'agent' }) }, authEnv);
+assert(postA.status === 201 && postA.body.status === 'pending_approval' && postA.body.user_id === regA.body.user.id, 'alice agent post pending');
+const bobList = await call('/api/posts', { headers: HB }, authEnv);
+assert(!bobList.body.some(x => x.id === postA.body.id), 'bob list excludes alice post');
+assert((await call('/api/posts/' + postA.body.id, { headers: HB }, authEnv)).status === 404, 'bob get alice post 404');
+assert((await call('/api/posts/' + postA.body.id, { method: 'PATCH', headers: HB, body: JSON.stringify({ title: 'hijack' }) }, authEnv)).status === 404, 'bob edit alice post 404');
+assert((await call('/api/posts/' + postA.body.id, { method: 'DELETE', headers: HB }, authEnv)).status === 404, 'bob delete alice post 404');
+assert((await call('/api/posts/' + postA.body.id + '/approve', { method: 'POST', headers: HB }, authEnv)).status === 404, 'bob approve alice post 404');
+assert((await call('/api/posts/' + postA.body.id + '/receipt', { headers: HB }, authEnv)).status === 404, 'bob receipt alice post 404');
+assert((await call('/api/posts/' + postA.body.id + '/approve', { method: 'POST', headers: SA }, authEnv)).status === 200, 'alice session approves own post');
+// legacy owner still works and does not see alice data
+const ownerList = await call('/api/posts', { headers: H }, authEnv);
+assert(ownerList.status === 200 && ownerList.body.some(x => x.id === id) && !ownerList.body.some(x => x.id === postA.body.id), 'legacy owner key scoped to owner data');
+// media isolation + namespaced KV key
+const upA = await call('/api/media', { method: 'POST', headers: { ...HA, 'content-type': 'image/png', 'x-filename': 'alice.png' }, body: pngBytes }, authEnv);
+assert(upA.status === 201 && kvstore.has('media/' + regA.body.user.id + '/' + upA.body.id), 'alice media kv namespaced');
+assert(!(await call('/api/media', { headers: HB }, authEnv)).body.some(m => m.id === upA.body.id), 'bob media list excludes alice');
+assert((await call('/api/media/' + upA.body.id, { method: 'DELETE', headers: HB }, authEnv)).status === 404, 'bob delete alice media 404');
+assert((await call('/api/posts', { method: 'POST', headers: HB, body: JSON.stringify({ body: 'steal image', media_ids: [upA.body.id] }) }, authEnv)).status === 400, 'bob cannot attach alice media');
+// settings isolation
+await call('/api/settings', { method: 'PUT', headers: SA, body: JSON.stringify({ approval_mode: 'manual' }) }, authEnv);
+assert((await call('/api/settings', { headers: SA }, authEnv)).body.approval_mode === 'manual', 'alice settings manual');
+assert((await call('/api/settings', { headers: SB }, authEnv)).body.approval_mode === 'review', 'bob settings unaffected');
+await call('/api/settings', { method: 'PUT', headers: SA, body: JSON.stringify({ approval_mode: 'review' }) }, authEnv);
+// per-user Bluesky connect (mock verify) + publish uses alice creds
+let bskyLogins = [];
+globalThis.fetch = async (url, init) => {
+  const u = String(url);
+  if (u.includes('createSession')) {
+    const creds = JSON.parse(init.body); bskyLogins.push(creds);
+    if (creds.identifier === 'alice.bsky.social' && creds.password === 'alice-app-pw') return Response.json({ accessJwt: 'jwt-alice', did: 'did:plc:alice' });
+    return Response.json({ error: 'Invalid identifier or password' }, { status: 401 });
+  }
+  if (u.includes('createRecord')) return Response.json({ uri: 'at://did:plc:alice/app.bsky.feed.post/alice123' });
+  throw new Error('unexpected fetch ' + u);
+};
+assert((await call('/api/channels/bluesky', { method: 'POST', headers: HA, body: JSON.stringify({ handle: 'alice.bsky.social', app_password: 'alice-app-pw' }) }, authEnv)).status === 403, 'api key cannot connect channel');
+assert((await call('/api/channels/bluesky', { method: 'POST', headers: SA, body: JSON.stringify({ handle: 'alice.bsky.social', app_password: 'wrong' }) }, authEnv)).status === 400, 'bluesky connect verifies credentials');
+const connA = await call('/api/channels/bluesky', { method: 'POST', headers: SA, body: JSON.stringify({ handle: 'alice.bsky.social', app_password: 'alice-app-pw' }) }, authEnv);
+assert(connA.status === 201 && connA.body.connected === true && !JSON.stringify(connA.body).includes('alice-app-pw'), 'bluesky connected, secret not returned');
+const channelsA = await call('/api/channels', { headers: SA }, authEnv);
+assert(channelsA.body.some(c => c.platform === 'bluesky' && c.handle === 'alice.bsky.social')
+  && !JSON.stringify(channelsA.body).includes('alice-app-pw'), 'channel list no secret');
+assert((await call('/api/channels', { headers: SB }, authEnv)).body.length === 0, 'bob has no channels');
+assert((await call('/api/settings', { headers: SB }, authEnv)).body.platforms.find(x => x.id === 'bluesky').connected === false, 'bob bluesky not connected');
+assert((await call('/api/settings', { headers: SA }, authEnv)).body.platforms.find(x => x.id === 'bluesky').connected === true, 'alice bluesky connected in settings');
+const dueA = await call('/api/posts', { method: 'POST', headers: SA, body: JSON.stringify({ title: 'alice due', body: 'alice publishes', channels: ['bluesky'], scheduled_at: new Date(Date.now() - 60e3).toISOString(), source: 'ui' }) }, authEnv);
+bskyLogins = [];
+const pubA = await call('/api/publish-due', { method: 'POST', headers: HA }, authEnv);
+assert(pubA.body.some(x => x.id === dueA.body.id && x.status === 'published' && x.external_id.endsWith('/alice123')), 'alice post published via own connection');
+assert(bskyLogins.length === 1 && bskyLogins[0].identifier === 'alice.bsky.social' && bskyLogins[0].password === 'alice-app-pw', 'publish used alice credentials');
+assert((await call('/api/channels/bluesky', { method: 'DELETE', headers: SB }, authEnv)).status === 404, 'bob cannot disconnect alice channel');
+assert((await call('/api/channels/bluesky', { method: 'DELETE', headers: SA }, authEnv)).status === 200, 'alice disconnects bluesky');
+globalThis.fetch = realFetch;
+// logout revokes session
+assert((await call('/api/auth/logout', { method: 'POST', headers: { authorization: 'Bearer ' + loginA.body.token } }, authEnv)).status === 200, 'logout ok');
+assert((await call('/api/auth/me', { headers: { authorization: 'Bearer ' + loginA.body.token } }, authEnv)).status === 401, 'logged-out session rejected');
+
+
 // MCP tools/list (11), update_post, delete_post, get_post_status, get_receipt, get_daily_report, notification 202
 const tools = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
 assert(tools.body.result.tools.length === 11, 'mcp 11 tools, got ' + tools.body.result.tools.length);
@@ -383,7 +475,7 @@ for (const marker of ['Your AI Agent posts. You approve.', 'Tell Your <span>AI A
   'id="features"', 'id="how"', 'id="platforms"', 'id="pricing"', 'id="faq"', 'id="connect"',
   'Bluesky <span class="badge">Live</span>', 'Coming soon', 'Permissions &amp; approval',
   'Drag-and-drop calendar', 'Publish receipts', 'Daily report feedback loop',
-  'Connect your agent', 'mcpServers', 'YOUR_API_KEY', 'Early-access pricing',
+  'Connect your agent', 'mcpServers', 'YOUR_API_KEY', 'Early-access pricing', 'Registration is open for early access', 'How do I get an API key?',
   '$0', '$9', '$19', 'no checkout', 'prefers-reduced-motion', '#2563EB', '#EA580C']) {
   assert(landing.includes(marker), 'landing marker missing: ' + marker);
 }
@@ -393,6 +485,9 @@ assert(!landing.includes('id="keyInput"'), 'landing is not the console');
 const html = await (await worker.fetch(new Request('http://localhost/app'), env, {})).text();
 assert(!html.includes('prompt('), 'ui has no prompt() key flow');
 for (const marker of ['id="keyInput"', 'id="connectBtn"', 'id="disconnectBtn"', "sessionStorage.getItem('loopcast_key')",
+  'id="authTabs"', 'data-auth="login"', 'data-auth="register"', 'data-auth="apikey"', 'id="emailInput"', 'id="passwordInput"', 'id="authSubmitBtn"',
+  'id="newKeyPanel"', 'id="newKeyValue"', 'id="copyNewKeyBtn"', 'shown', 'id="keyList"', 'id="createKeyBtn"', 'id="mcpConfig"', 'loadKeys', 'createKey',
+  'id="bskyHandle"', 'id="bskyAppPassword"', 'id="bskyConnectBtn"', 'id="bskyDisconnectBtn"', 'connectBluesky', 'loopcast_session',
   'id="week"', 'No posts this day', 'id="statPending"', 'id="statScheduled"', 'id="statPublished"', 'id="statFailed"',
   'data-tab="calendar"', 'data-tab="approval"', 'data-tab="create"', 'data-tab="report"', 'data-tab="logs"', 'data-tab="settings"', 'data-tab="connect"',
   'Daily report', 'id="collectBtn"', 'Collect metrics now', 'id="reportBody"', 'id="reportSummary"', 'loadReport', 'collectMetricsNow',
@@ -411,4 +506,4 @@ for (const marker of ['id="keyInput"', 'id="connectBtn"', 'id="disconnectBtn"', 
 }
 assert(!html.includes("onclick=\"approvePost(\\'"), 'ui approve onclick quoting bug fixed');
 
-console.log('smoke ok: landing homepage + /app console routing, fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, metrics+report, layered media url+kv image publish, edit/delete + approval re-check + published guards, MCP x11, legacy guard, console UI');
+console.log('smoke ok: multi-user register/login/keys/isolation/bluesky-connect,  landing homepage + /app console routing, fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, metrics+report, layered media url+kv image publish, edit/delete + approval re-check + published guards, MCP x11, legacy guard, console UI');
