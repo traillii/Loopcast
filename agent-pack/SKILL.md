@@ -46,12 +46,25 @@ by design).
 | `get_post_status` | `id` | One post's status: `pending_approval` / `scheduled` / `published` / `failed` / `rejected` |
 | `get_receipt` | `id` | Full lifecycle audit events for one post |
 | `get_daily_report` | — | Daily report: counts, last-24h published with engagement, top post, upcoming, failures, recommendations |
-| `collect_metrics` | — | Refresh engagement snapshots (likes/reposts/replies/quotes) for published Bluesky posts now |
+| `collect_metrics` | — | Refresh engagement snapshots (likes/reposts/replies/quotes) for published Bluesky and Threads posts now |
 
-Channels: only `bluesky` publishes for real today. `threads`, `x`,
-`facebook`, `instagram`, `tiktok` are not connected yet (platform developer
-review) — posts to them land in a manual-ready state, they do **not** go
-live. Do not promise otherwise.
+Channels: `bluesky` publishes for real today. `threads` is **Beta**: the
+integration is built (OAuth connect in console Settings, 500-character
+limit, text/image/carousel posts, receipts with permalink, insights), but
+it only publishes for a user who has connected Threads after the Meta app
+setup/review completes — until then, or for users who have not connected,
+Threads posts wait in a manual-ready state and do **not** go live. Check
+`GET /api/settings` platform status before promising a Threads publish.
+Bodies over 500 characters with `threads` selected are rejected at create
+and edit time (`THREADS_TEXT_TOO_LONG`) — count before submitting, and
+write to the strictest target channel (Bluesky 300 < Threads 500). A post
+targeting both channels publishes to each connected one; the receipt's
+`external_ids` carries each channel's id (plus `threads_url` permalink),
+and a partial failure is reported as `PARTIAL_PUBLISH` without re-posting
+to the channel that already went live. `x`, `facebook`, `instagram`,
+`tiktok` are not connected yet (platform developer review) — posts to them
+land in a manual-ready state, they do **not** go live. Do not promise
+otherwise.
 
 ## REST fallback
 
@@ -154,8 +167,9 @@ for a series.
   One CTA maximum.
 - **Length:** Bluesky hard limit is **300 characters** — count before
   submitting, including hashtags and link text. Aim for 150–260 so it
-  reads at a glance. (Other channels, when connected: X 280, Threads
-  500 — write to the strictest target channel.)
+  reads at a glance. (Threads limit is 500, X 280 — write to the
+  strictest target channel; over-500 bodies with `threads` selected are
+  rejected, not truncated.)
 - **Hashtags sparingly:** Bluesky 0–3, specific over generic
   (#BuildInPublic over #success). No hashtag walls.
 - **No clickbait, no false claims, no engagement bait** ("like if you

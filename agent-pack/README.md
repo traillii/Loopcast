@@ -6,7 +6,8 @@ content into five apps.
 
 **What you get:** your agent creates posts via MCP or REST, Loopcast holds
 them to your approval mode and daily cap, publishes on schedule (Bluesky
-live today; other channels after platform review), retries failures, and
+live today; Threads in Beta — OAuth connect in Settings once the Meta app
+setup/review completes; other channels after platform review), retries failures, and
 hands your agent a receipt for every post. You supervise on the calendar at
 your Loopcast URL: drag to reschedule, approve/reject with one tap.
 
@@ -113,7 +114,22 @@ Plus a **daily post cap** (default 20) that hard-stops runaway agents.
 Rejected posts carry your reason back to the agent in the receipt, so it
 learns what you don't want.
 
-## 5. Troubleshooting
+## 5. Threads (Beta)
+
+Threads uses Meta OAuth — no password is shared. Once the operator has
+created the Meta app and set `THREADS_APP_ID` / `THREADS_APP_SECRET`
+secrets (until then the console shows "setup pending" and the API returns
+`THREADS_NOT_CONFIGURED`), each user connects in console **Settings →
+Connect Threads**. The long-lived token (~60 days) is stored encrypted,
+auto-refreshed when under 7 days remain, and flagged `needs_reconnect` in
+Settings if refresh fails. Limits: 500 characters per post (over-limit
+bodies with `threads` selected are rejected with `THREADS_TEXT_TOO_LONG`),
+images are fetched by Threads from a public URL (external URL media keeps
+its original link; KV uploads are served from `/api/media/:id`), up to 4
+images as a carousel. Receipts carry `external_ids.threads` and
+`external_ids.threads_url` (permalink); insights feed the daily report.
+
+## 6. Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
@@ -121,5 +137,5 @@ learns what you don't want.
 | `409` on approve/reject | The post is no longer `pending_approval` (already approved, published, or rejected). Re-check status; don't retry blindly. |
 | `429 daily post cap reached` | The cap did its job. Wait until tomorrow or raise the cap in Settings. Agents should back off, not loop. |
 | Post stuck in `pending_approval` | Approval mode is `review`/`manual`, or the post contains a link/price claim. Approve it in the console calendar or Approval queue tab. |
-| Post `scheduled` but not publishing | Publishing runs on a 5-minute cron; give it a few minutes past the due time. Only Bluesky publishes for real today — other channels wait for platform review and land in a manual-ready state. Check the receipt for the exact error. |
+| Post `scheduled` but not publishing | Publishing runs on a 5-minute cron; give it a few minutes past the due time. Bluesky publishes for real today; Threads (Beta) publishes only for users who connected it in Settings after Meta app setup — otherwise it waits manual-ready, as do other channels pending platform review. Check the receipt for the exact error. |
 | MCP client can't connect | Confirm the URL ends in `/mcp`, transport is HTTP (not stdio/SSE), and the header is sent. Test with the curl examples first to isolate key vs. client config. |
