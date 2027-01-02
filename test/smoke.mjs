@@ -489,15 +489,15 @@ const thEnv = { ...authEnv, THREADS_APP_ID: 'app123', THREADS_APP_SECRET: 'app-s
 assert((await call('/auth/threads/start?format=json', { headers: HA }, thEnv)).status === 403, 'api key cannot start threads oauth');
 assert((await call('/auth/threads/start?format=json', {}, thEnv)).status === 401, 'threads start requires auth');
 const thStart = await call('/auth/threads/start?format=json', { headers: SA }, thEnv);
-assert(thStart.status === 200 && thStart.body.authorize_url.startsWith('https://threads.net/oauth/authorize?'), 'threads authorize url');
+assert(thStart.status === 200 && thStart.body.authorize_url.startsWith('https://www.threads.com/oauth/authorize?'), 'threads authorize url');
 const thAuthUrl = new URL(thStart.body.authorize_url);
 assert(thAuthUrl.searchParams.get('client_id') === 'app123'
   && thAuthUrl.searchParams.get('redirect_uri') === 'https://loopcast.qq596337481.workers.dev/auth/threads/callback'
-  && thAuthUrl.searchParams.get('scope') === 'threads_basic,threads_content_publish,threads_manage_insights'
+  && thAuthUrl.searchParams.get('scope') === 'threads_basic,threads_content_publish,threads_manage_insights,threads_read_replies,threads_manage_replies'
   && thAuthUrl.searchParams.get('response_type') === 'code'
   && thAuthUrl.searchParams.get('state').includes('.'), 'threads authorize params: ' + thStart.body.authorize_url);
 const thStartRedirect = await worker.fetch(new Request('http://localhost/auth/threads/start', { headers: SA }), thEnv, {});
-assert(thStartRedirect.status === 302 && thStartRedirect.headers.get('location').startsWith('https://threads.net/oauth/authorize?'), 'threads start 302 redirect');
+assert(thStartRedirect.status === 302 && thStartRedirect.headers.get('location').startsWith('https://www.threads.com/oauth/authorize?'), 'threads start 302 redirect');
 // tampered state rejected at callback (redirects to console with reason, no connect)
 const badState = thAuthUrl.searchParams.get('state').slice(0, -2) + 'xx';
 const thBadCb = await worker.fetch(new Request('http://localhost/auth/threads/callback?code=abc&state=' + encodeURIComponent(badState)), thEnv, {});
@@ -508,31 +508,31 @@ assert(thBadCb.status === 302 && thBadCb.headers.get('location').includes('threa
 let thLongExpires = 60 * 86400, thRefreshOk = true, thCalls = [], thContainerParams = null;
 globalThis.fetch = async (url, init) => {
   const u = String(url); thCalls.push(u);
-  if (u === 'https://graph.threads.net/oauth/access_token') {
+  if (u === 'https://graph.threads.com/oauth/access_token') {
     const form = new URLSearchParams(init.body);
     assert(form.get('grant_type') === 'authorization_code' && form.get('client_id') === 'app123'
       && form.get('redirect_uri') === 'https://loopcast.qq596337481.workers.dev/auth/threads/callback', 'code exchange form');
     return Response.json({ access_token: 'short-token', user_id: 4242 });
   }
-  if (u.startsWith('https://graph.threads.net/access_token?')) {
+  if (u.startsWith('https://graph.threads.com/access_token?')) {
     assert(u.includes('grant_type=th_exchange_token'), 'long-lived exchange');
     return Response.json({ access_token: 'long-token', token_type: 'bearer', expires_in: thLongExpires });
   }
-  if (u.startsWith('https://graph.threads.net/refresh_access_token?')) {
+  if (u.startsWith('https://graph.threads.com/refresh_access_token?')) {
     assert(u.includes('grant_type=th_refresh_token'), 'refresh grant');
     return thRefreshOk
       ? Response.json({ access_token: 'refreshed-token', token_type: 'bearer', expires_in: 60 * 86400 })
       : Response.json({ error: { message: 'token expired' } }, { status: 400 });
   }
-  if (u.startsWith('https://graph.threads.net/v1.0/me?')) return Response.json({ id: '4242', username: 'alice.threads' });
+  if (u.startsWith('https://graph.threads.com/v1.0/me?')) return Response.json({ id: '4242', username: 'alice.threads' });
   if (/\/v1\.0\/4242\/threads\?/.test(u)) { thContainerParams = new URL(u).searchParams; return Response.json({ id: 'container1' }); }
-  if (u.startsWith('https://graph.threads.net/v1.0/container1?')) return Response.json({ status: 'FINISHED' });
+  if (u.startsWith('https://graph.threads.com/v1.0/container1?')) return Response.json({ status: 'FINISHED' });
   if (/\/v1\.0\/4242\/threads_publish\?/.test(u)) {
     assert(new URL(u).searchParams.get('creation_id') === 'container1', 'publish creation_id');
     return Response.json({ id: 'th_post_1' });
   }
-  if (u.startsWith('https://graph.threads.net/v1.0/th_post_1?')) return Response.json({ permalink: 'https://www.threads.net/@alice.threads/post/xyz' });
-  if (u.startsWith('https://graph.threads.net/v1.0/th_post_1/insights?')) {
+  if (u.startsWith('https://graph.threads.com/v1.0/th_post_1?')) return Response.json({ permalink: 'https://www.threads.net/@alice.threads/post/xyz' });
+  if (u.startsWith('https://graph.threads.com/v1.0/th_post_1/insights?')) {
     return Response.json({ data: [
       { name: 'likes', values: [{ value: 11 }] }, { name: 'replies', values: [{ value: 2 }] },
       { name: 'reposts', values: [{ value: 3 }] }, { name: 'quotes', values: [{ value: 1 }] },
@@ -614,11 +614,122 @@ assert((await call('/api/channels/threads', { method: 'DELETE', headers: SB }, t
 assert(!(await call('/api/channels', { headers: SB }, thEnv)).body.some(c => c.platform === 'threads'), 'bob threads gone');
 
 
-// MCP tools/list (11), update_post, delete_post, get_post_status, get_receipt, get_daily_report, notification 202
+
+// Comment inbox + replies: Bluesky sync/dedupe, review-mode draft -> approve
+// sends with reply root/parent refs, auto-mode direct + sensitive draft,
+// Threads permission degrade then success, cross-user isolation, ignore.
+let thRepliesPermitted = false, replyRecords = [], thReplyContainer = null;
+globalThis.fetch = async (url, init) => {
+  const u = String(url);
+  if (u.includes('app.bsky.feed.getPostThread')) {
+    assert(decodeURIComponent(u).includes('at://did:plc:alice/app.bsky.feed.post/alice123'), 'getPostThread uri');
+    const mk = (rkey, handle, did, text, parent) => ({ post: {
+      uri: 'at://' + did + '/app.bsky.feed.post/' + rkey, cid: 'cid-' + rkey,
+      author: { did, handle, displayName: handle.split('.')[0] },
+      record: { text, createdAt: '2027-01-02T10:00:00.000Z',
+        reply: { root: { uri: 'at://did:plc:alice/app.bsky.feed.post/alice123', cid: 'cid-root' },
+                 parent: { uri: parent, cid: 'cid-parent' } } }
+    }, replies: [] });
+    const c1 = mk('c1', 'fan.bsky.social', 'did:plc:fan', 'Approval step is what I trust. Do receipts change your drafts?', 'at://did:plc:alice/app.bsky.feed.post/alice123');
+    c1.replies = [mk('c2', 'nested.bsky.social', 'did:plc:nested', 'Nested question here', 'at://did:plc:fan/app.bsky.feed.post/c1')];
+    const own = mk('own1', 'alice.bsky.social', 'did:plc:alice', 'my own reply, skip me', 'at://did:plc:alice/app.bsky.feed.post/alice123');
+    const c3 = mk('c3', 'spam.bsky.social', 'did:plc:spam', 'ignore me please', 'at://did:plc:alice/app.bsky.feed.post/alice123');
+    return Response.json({ thread: { post: {
+      uri: 'at://did:plc:alice/app.bsky.feed.post/alice123', cid: 'cid-root',
+      author: { did: 'did:plc:alice', handle: 'alice.bsky.social' },
+      record: { text: 'alice publishes', createdAt: '2027-01-02T09:00:00.000Z' }
+    }, replies: [c1, own, c3] } });
+  }
+  if (u.includes('createSession')) {
+    const creds = JSON.parse(init.body);
+    if (creds.identifier === 'alice.bsky.social' && creds.password === 'alice-app-pw') return Response.json({ accessJwt: 'jwt-alice', did: 'did:plc:alice' });
+    return Response.json({ error: 'Invalid identifier or password' }, { status: 401 });
+  }
+  if (u.includes('createRecord')) {
+    replyRecords.push(JSON.parse(init.body));
+    return Response.json({ uri: 'at://did:plc:alice/app.bsky.feed.post/reply' + replyRecords.length });
+  }
+  if (/\/v1\.0\/th_post_1\/replies\?/.test(u)) {
+    if (!thRepliesPermitted) return Response.json({ error: { message: '(#10) Application does not have permission for this action', code: 10 } }, { status: 400 });
+    return Response.json({ data: [
+      { id: 'th_c1', text: 'Threads fan comment', username: 'threads.fan', timestamp: '2027-01-02T11:00:00.000Z', is_reply: true },
+      { id: 'th_own', text: 'own reply', username: 'alice.threads', timestamp: '2027-01-02T11:01:00.000Z', is_reply: true, is_reply_owned_by_me: true }
+    ] });
+  }
+  if (/\/v1\.0\/4242\/threads\?/.test(u)) { thReplyContainer = new URL(u).searchParams; return Response.json({ id: 'container1' }); }
+  if (u.startsWith('https://graph.threads.com/v1.0/container1?')) return Response.json({ status: 'FINISHED' });
+  if (/\/v1\.0\/4242\/threads_publish\?/.test(u)) return Response.json({ id: 'th_reply_1' });
+  throw new Error('unexpected comments fetch ' + u);
+};
+// alice reconnects Bluesky (disconnected above) so replies can send
+assert((await call('/api/channels/bluesky', { method: 'POST', headers: SA, body: JSON.stringify({ handle: 'alice.bsky.social', app_password: 'alice-app-pw' }) }, thEnv)).status === 201, 'alice reconnects bluesky for replies');
+const sync1 = await call('/api/comments/sync', { method: 'POST', headers: HA }, thEnv);
+const syncBsky = sync1.body.results.find(r => r.platform === 'bluesky');
+assert(syncBsky && syncBsky.ok && syncBsky.found === 3 && syncBsky.created === 3, 'bluesky comments synced (own reply skipped): ' + JSON.stringify(sync1.body));
+const syncTh = sync1.body.results.find(r => r.platform === 'threads');
+assert(syncTh && syncTh.ok === false && syncTh.permission_required === true && syncTh.error.includes('THREADS_REPLIES_PERMISSION_REQUIRED'), 'threads replies permission degrade: ' + JSON.stringify(syncTh));
+const commentsA = await call('/api/comments', { headers: HA }, thEnv);
+assert(commentsA.body.length === 3 && commentsA.body.every(c => c.status === 'new' && c.platform === 'bluesky'), 'alice inbox 3 new: ' + JSON.stringify(commentsA.body));
+assert((await call('/api/comments', { headers: SB }, thEnv)).body.length === 0, 'bob inbox empty (isolation)');
+const fanComment = commentsA.body.find(c => c.author_handle === 'fan.bsky.social');
+const nestedComment = commentsA.body.find(c => c.author_handle === 'nested.bsky.social');
+const spamComment = commentsA.body.find(c => c.author_handle === 'spam.bsky.social');
+assert(fanComment && nestedComment && spamComment, 'comment authors parsed');
+assert((await call('/api/comments/' + fanComment.id + '/reply', { method: 'POST', headers: HB, body: JSON.stringify({ body: 'bob hijack' }) }, thEnv)).status === 404, 'bob cannot reply to alice comment');
+// re-sync dedupes by external_id
+const sync2 = await call('/api/comments/sync', { method: 'POST', headers: HA }, thEnv);
+assert(sync2.body.created === 0 && (await call('/api/comments', { headers: HA }, thEnv)).body.length === 3, 'comment sync dedupe');
+// review mode: agent reply via MCP lands as draft, nothing sent
+replyRecords = [];
+const mcpDraft = await call('/mcp', { method: 'POST', headers: HA, body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'reply_comment', arguments: { id: fanComment.id, body: 'Exactly — approval is the safety gate.' } } }) }, thEnv);
+assert(mcpDraft.body.result.content[0].text.includes('"drafted"'), 'review mode reply drafted: ' + JSON.stringify(mcpDraft.body));
+assert(replyRecords.length === 0, 'drafted reply not sent');
+// human approves with edited text -> sends with root/parent refs
+const approvedReply = await call('/api/comments/' + fanComment.id + '/approve', { method: 'POST', headers: SA, body: JSON.stringify({ body: 'Exactly — approval is the safety gate. Receipts make me pause before approving.' }) }, thEnv);
+assert(approvedReply.body.status === 'replied' && approvedReply.body.reply_external_id.endsWith('/reply1'), 'approved reply sent: ' + JSON.stringify(approvedReply.body));
+assert(replyRecords.length === 1
+  && replyRecords[0].record.reply.root.uri === 'at://did:plc:alice/app.bsky.feed.post/alice123'
+  && replyRecords[0].record.reply.root.cid === 'cid-root'
+  && replyRecords[0].record.reply.parent.uri === 'at://did:plc:fan/app.bsky.feed.post/c1'
+  && replyRecords[0].record.reply.parent.cid === 'cid-c1', 'bluesky reply root/parent refs: ' + JSON.stringify(replyRecords[0]));
+assert((await call('/api/comments/' + fanComment.id + '/reply', { method: 'POST', headers: HA, body: JSON.stringify({ body: 'again' }) }, thEnv)).status === 409, 'double reply 409');
+// auto mode: sensitive reply still drafts; approve sends it
+await call('/api/settings', { method: 'PUT', headers: SA, body: JSON.stringify({ approval_mode: 'auto' }) }, thEnv);
+const sensitiveReply = await call('/api/comments/' + nestedComment.id + '/reply', { method: 'POST', headers: HA, body: JSON.stringify({ body: 'Details at https://example.com' }) }, thEnv);
+assert(sensitiveReply.body.status === 'drafted' && replyRecords.length === 1, 'auto mode sensitive reply drafted');
+const nestedApproved = await call('/api/comments/' + nestedComment.id + '/approve', { method: 'POST', headers: SA, body: JSON.stringify({}) }, thEnv);
+assert(nestedApproved.body.status === 'replied' && replyRecords.length === 2
+  && replyRecords[1].record.reply.parent.uri === 'at://did:plc:nested/app.bsky.feed.post/c2', 'nested reply parent ref');
+// ignore flow
+assert((await call('/api/comments/' + spamComment.id + '/ignore', { method: 'POST', headers: SA }, thEnv)).body.status === 'ignored', 'comment ignored');
+assert((await call('/api/comments/' + spamComment.id + '/reply', { method: 'POST', headers: HA, body: JSON.stringify({ body: 'late' }) }, thEnv)).status === 409, 'ignored comment reply 409');
+assert((await call('/api/comments?status=replied', { headers: HA }, thEnv)).body.length === 2, 'status filter replied');
+// Threads: permission granted -> sync + draft (back to review) + approve sends reply_to_id container
+await call('/api/settings', { method: 'PUT', headers: SA, body: JSON.stringify({ approval_mode: 'review' }) }, thEnv);
+thRepliesPermitted = true;
+const sync3 = await call('/api/comments/sync', { method: 'POST', headers: HA }, thEnv);
+const syncTh3 = sync3.body.results.find(r => r.platform === 'threads');
+assert(syncTh3 && syncTh3.ok && syncTh3.found === 1 && syncTh3.created === 1, 'threads comments synced (own skipped): ' + JSON.stringify(syncTh3));
+const thComment = (await call('/api/comments?platform=threads', { headers: HA }, thEnv)).body[0];
+assert(thComment && thComment.author_handle === 'threads.fan' && thComment.external_id === 'th_c1', 'threads comment parsed');
+const thDraft = await call('/mcp', { method: 'POST', headers: HA, body: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'reply_comment', arguments: { id: thComment.id, body: 'Thanks for the comment!' } } }) }, thEnv);
+assert(thDraft.body.result.content[0].text.includes('"drafted"'), 'threads reply drafted in review mode');
+const thApproved = await call('/api/comments/' + thComment.id + '/approve', { method: 'POST', headers: SA, body: JSON.stringify({}) }, thEnv);
+assert(thApproved.body.status === 'replied' && thApproved.body.reply_external_id === 'th_reply_1', 'threads reply sent: ' + JSON.stringify(thApproved.body));
+assert(thReplyContainer && thReplyContainer.get('reply_to_id') === 'th_c1' && thReplyContainer.get('media_type') === 'TEXT'
+  && thReplyContainer.get('text') === 'Thanks for the comment!', 'threads reply container reply_to_id');
+// MCP list_comments
+const mcpComments = await call('/mcp', { method: 'POST', headers: HA, body: JSON.stringify({ jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'list_comments', arguments: { status: 'replied' } } }) }, thEnv);
+assert(mcpComments.body.result.content[0].text.includes('fan.bsky.social') && mcpComments.body.result.content[0].text.includes('threads.fan'), 'mcp list_comments');
+globalThis.fetch = realFetch;
+
+
+// MCP tools/list (13), update_post, delete_post, get_post_status, get_receipt, get_daily_report, notification 202
 const tools = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
-assert(tools.body.result.tools.length === 11, 'mcp 11 tools, got ' + tools.body.result.tools.length);
+assert(tools.body.result.tools.length === 13, 'mcp 13 tools, got ' + tools.body.result.tools.length);
 assert(tools.body.result.tools.some(t => t.name === 'get_daily_report') && tools.body.result.tools.some(t => t.name === 'collect_metrics'), 'mcp report tools listed');
 assert(tools.body.result.tools.some(t => t.name === 'update_post') && tools.body.result.tools.some(t => t.name === 'delete_post'), 'mcp update/delete tools listed');
+assert(tools.body.result.tools.some(t => t.name === 'list_comments') && tools.body.result.tools.some(t => t.name === 'reply_comment'), 'mcp comment tools listed');
 assert(tools.body.result.tools.find(t => t.name === 'update_post').inputSchema.properties.media_ids, 'mcp update_post media_ids schema');
 const mcpEdit = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'update_post', arguments: { id: editMe.body.id, title: 'mcp edited', scheduled_at: '2027-01-10T09:00:00.000Z' } } }) }, mediaEnv);
 assert(mcpEdit.body.result.content[0].text.includes('"mcp edited"') && mcpEdit.body.result.content[0].text.includes('2027-01-10'), 'mcp update_post: ' + JSON.stringify(mcpEdit.body));
@@ -671,7 +782,7 @@ for (const marker of ['id="keyInput"', 'id="connectBtn"', 'id="disconnectBtn"', 
   'id="bskyHandle"', 'id="bskyAppPassword"', 'id="bskyConnectBtn"', 'id="bskyDisconnectBtn"', 'connectBluesky', 'loopcast_session',
   'id="threadsConnectBtn"', 'id="threadsDisconnectBtn"', 'connectThreads', 'disconnectThreads', 'Threads (Beta, 500 chars)', '/auth/threads/start?format=json',
   'id="week"', 'No posts this day', 'id="statPending"', 'id="statScheduled"', 'id="statPublished"', 'id="statFailed"',
-  'data-tab="calendar"', 'data-tab="approval"', 'data-tab="create"', 'data-tab="report"', 'data-tab="logs"', 'data-tab="settings"', 'data-tab="connect"',
+  'data-tab="calendar"', 'data-tab="approval"', 'data-tab="comments"', 'data-tab="create"', 'data-tab="report"', 'data-tab="logs"', 'data-tab="settings"', 'data-tab="connect"',
   'Daily report', 'id="collectBtn"', 'Collect metrics now', 'id="reportBody"', 'id="reportSummary"', 'loadReport', 'collectMetricsNow',
   'Approval queue', 'id="approvalList"', 'Create post', 'id="postTitle"', 'id="postBody"', 'value="bluesky"', 'value="threads"', 'value="x"',
   'id="postWhen"', 'Settings', 'id="approvalMode"', 'id="dailyCap"', 'id="saveSettingsBtn"', 'id="platformList"',
@@ -683,9 +794,9 @@ for (const marker of ['id="keyInput"', 'id="connectBtn"', 'id="disconnectBtn"', 
   'id="editModal"', 'id="editTitle"', 'id="editBody"', 'id="editWhen"', 'id="editMedia"',
   'name="editChannel"', 'id="editSaveBtn"', 'id="editCancelBtn"', 'openEdit', 'saveEdit',
   'deletePostUi', 'editDeleteRow', "confirm('Delete", "method:'DELETE'", "method:'PATCH'",
-  'update_post', 'delete_post', 'editable(p)']) {
+  'update_post', 'delete_post', 'editable(p)', 'id="commentsList"', 'id="syncCommentsBtn"', 'Sync comments now', 'Comment inbox', 'loadComments', 'renderComments', 'sendCommentReply', 'ignoreCommentUi', 'syncCommentsNow', 'threads_read_replies', 'list_comments', 'reply_comment']) {
   assert(html.includes(marker), 'ui marker missing: ' + marker);
 }
 assert(!html.includes("onclick=\"approvePost(\\'"), 'ui approve onclick quoting bug fixed');
 
-console.log('smoke ok: multi-user register/login/keys/isolation/bluesky-connect, threads-beta oauth/container/500-char/insights/refresh,  landing homepage + /app console routing, fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, metrics+report, layered media url+kv image publish, edit/delete + approval re-check + published guards, MCP x11, legacy guard, console UI');
+console.log('smoke ok: multi-user register/login/keys/isolation/bluesky-connect, threads-beta oauth/container/500-char/insights/refresh,  landing homepage + /app console routing, fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, metrics+report, layered media url+kv image publish, edit/delete + approval re-check + published guards, comment inbox+replies (bluesky/threads, draft-approve, permission degrade), MCP x13, legacy guard, console UI');
