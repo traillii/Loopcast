@@ -47,6 +47,8 @@ by design).
 | `get_receipt` | `id` | Full lifecycle audit events for one post |
 | `get_daily_report` | — | Daily report: counts, last-24h published with engagement, top post, upcoming, failures, recommendations |
 | `collect_metrics` | — | Refresh engagement snapshots (likes/reposts/replies/quotes) for published Bluesky and Threads posts now |
+| `list_comments` | `status` (`new`/`drafted`/`replied`/`ignored`), `platform`, `sync` (boolean) | Comment inbox: comments on the user's own published posts. `sync: true` fetches fresh comments first |
+| `reply_comment` | `id` (from `list_comments`), `body` | Reply result. In `review`/`manual` mode (or links/price claims) it returns status `drafted` — saved for human approval, **not sent**. In `auto` mode it sends and returns `replied` + `reply_external_id` |
 
 Channels: `bluesky` publishes for real today. `threads` is **Beta**: the
 integration is built (OAuth connect in console Settings, 500-character
@@ -80,6 +82,9 @@ If MCP is unavailable, use HTTP with the same key:
 - `GET /api/settings` — current approval mode, daily cap, channel connection status
 - `GET /api/report/daily` — daily report (same as `get_daily_report`)
 - `POST /api/metrics/collect` — refresh engagement snapshots now
+- `GET /api/comments` (`?status=new|drafted|replied|ignored`) — comment inbox
+- `POST /api/comments/sync` — sync comments on own published posts now
+- `POST /api/comments/:id/reply` (`{"body": "..."}`) — agent submission: follows approval mode (draft in review/manual, send in auto). `POST /api/comments/:id/approve` and `/ignore` are human actions
 - `POST /api/media/url` — register an external image URL (`{"url","alt"}`), preferred for images
 - `POST /api/media` — upload image bytes (multipart/raw), KV fallback
 
@@ -352,3 +357,36 @@ you have nowhere to host.
    `MEDIA_TOO_LARGE_FOR_BLUESKY`; a dead link fails with
    `MEDIA_FETCH_FAILED` — fix the hosting or compress, register a fresh
    media id, and create a fresh post rather than retrying blindly.
+
+
+## Comment inbox & replies
+
+Patrol comments as part of the loop (e.g. with the morning report, and
+whenever the human asks "any replies?"):
+
+1. **Sync, then list.** `list_comments` with `sync: true`, then work the
+   `status: "new"` items. Only comments on the human's own published posts
+   are synced — never go looking for unrelated conversations to jump into.
+2. **Draft in the human's voice.** Short, specific, answer what was actually
+   asked. Match the language of the comment. Bluesky replies max 300
+   characters, Threads max 500 — count before submitting.
+3. **Never invent.** No prices, discounts, dates, links, product claims, or
+   commitments the human did not give you. If the answer needs a fact you
+   don't have, draft a holding reply ("good question — checking") or flag
+   it to the human instead of guessing.
+4. **Escalate sensitive comments to the human** instead of replying:
+   complaints/refunds, legal or safety issues, harassment, personal data,
+   press/partnership offers, anything angry. Report who said what (their
+   words) and let the human decide.
+5. **Respect the approval gate.** `reply_comment` follows `approval_mode`:
+   in `review`/`manual` mode your reply lands as `drafted` and the human
+   approves (or edits) it in the console Comments tab; links/price claims
+   always wait. Report `drafted` honestly as "waiting for your approval" —
+   never claim a reply was sent without status `replied` and a
+   `reply_external_id`.
+6. **Threads permission errors are a setup step, not a retry loop.** If
+   sync/reply returns `THREADS_REPLIES_PERMISSION_REQUIRED`, reading
+   replies needs `threads_read_replies` and replying needs
+   `threads_manage_replies`: tell the human to add both permissions in the
+   Meta app and reconnect Threads in Settings. Bluesky comments keep
+   working meanwhile.

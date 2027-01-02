@@ -31,10 +31,10 @@ Your base URL below is written as `LOOPCAST_URL`, e.g.
 
 ## 2. Connect via MCP (recommended)
 
-Loopcast exposes a remote MCP endpoint at `LOOPCAST_URL/mcp` with 11 tools:
+Loopcast exposes a remote MCP endpoint at `LOOPCAST_URL/mcp` with 13 tools:
 `create_post`, `list_queue`, `reschedule_post`, `update_post`, `delete_post`,
 `publish_due`, `get_logs`, `get_post_status`, `get_receipt`, `get_daily_report`,
-`collect_metrics`. Auth is one header: `x-api-key`.
+`collect_metrics`, `list_comments`, `reply_comment`. Auth is one header: `x-api-key`.
 
 ### Claude Code
 
@@ -129,7 +129,21 @@ its original link; KV uploads are served from `/api/media/:id`), up to 4
 images as a carousel. Receipts carry `external_ids.threads` and
 `external_ids.threads_url` (permalink); insights feed the daily report.
 
-## 6. Troubleshooting
+## 6. Comment inbox & replies
+
+Comments on your own published posts land in the console **Comments** tab
+(and MCP `list_comments`; `sync: true` fetches fresh ones — a daily cron
+also syncs). Your agent drafts replies with `reply_comment`: in
+`review`/`manual` approval mode the draft waits in the Comments tab for
+you to approve, edit, or ignore; in `auto` mode it sends immediately
+(links/price claims always wait). Bluesky comments sync via the public
+API and replies post with your connected app password. Threads comments
+additionally need the `threads_read_replies` (read) and
+`threads_manage_replies` (reply) Meta permissions — add both in the Meta
+app and reconnect Threads; until then Threads comment sync/reply reports
+`THREADS_REPLIES_PERMISSION_REQUIRED` instead of failing silently.
+
+## 7. Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
