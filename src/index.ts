@@ -19,6 +19,11 @@ export interface Env {
   BLUESKY_APP_PASSWORD?: string;
   SESSION_SECRET?: string;
   ENCRYPTION_KEY?: string;
+  THREADS_APP_ID?: string;
+  THREADS_APP_SECRET?: string;
+  THREADS_REDIRECT_URI?: string; // default: production callback (must match Meta app exactly)
+  PUBLIC_BASE_URL?: string; // public origin for media URLs handed to Threads
+  THREADS_POLL_MS?: string; // container status poll interval (tests)
   YOUTUBE_API_KEY?: string;
   YT_DAILY_QUOTA_LIMIT?: string;
   YT_UPLOAD_COST?: string;
@@ -119,6 +124,7 @@ async function ensureSchema(env) {
       created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT)`,
     `CREATE TABLE IF NOT EXISTS channel_connections (user_id TEXT NOT NULL, platform TEXT NOT NULL,
       handle TEXT NOT NULL, secret_encrypted TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT,
+      external_user_id TEXT, expires_at TEXT, status TEXT NOT NULL DEFAULT 'connected',
       PRIMARY KEY (user_id, platform))`,
   ];
   for (const sql of stmts) await env.DB.prepare(sql).run();
@@ -131,6 +137,10 @@ async function ensureSchema(env) {
     "ALTER TABLE media ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner'",
     "ALTER TABLE agent_logs ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner'",
     'ALTER TABLE users ADD COLUMN password_hash TEXT',
+    'ALTER TABLE channel_connections ADD COLUMN external_user_id TEXT',
+    'ALTER TABLE channel_connections ADD COLUMN expires_at TEXT',
+    "ALTER TABLE channel_connections ADD COLUMN status TEXT NOT NULL DEFAULT 'connected'",
+    "ALTER TABLE posts ADD COLUMN external_ids TEXT NOT NULL DEFAULT '{}'",
   ]) { try { await env.DB.prepare(sql).run(); } catch (e) { /* already there */ } }
   try { await env.DB.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email) WHERE email IS NOT NULL').run(); } catch (e) { /* legacy duplicate emails: register still checks */ }
   await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_posts_user_due ON posts(user_id, status, scheduled_at)').run();
@@ -327,7 +337,7 @@ async function connectBluesky(env, userId, input) {
   });
   if (!login.ok) throw Object.assign(new Error('Bluesky login failed (' + login.status + '): check handle and app password'), { status: 400 });
   const row = { user_id: userId, platform: 'bluesky', handle, secret_encrypted: await encryptSecret(env, appPassword),
-    created_at: now(), updated_at: now() };
+    created_at: now(), updated_at: now(), external_user_id: null, expires_at: null, status: 'connected' };
   if (!env.DB) {
     const i = memory.channels.findIndex(c => c.user_id === userId && c.platform === 'bluesky');
     if (i >= 0) { row.created_at = memory.channels[i].created_at; memory.channels[i] = row; } else memory.channels.unshift(row);
@@ -344,8 +354,11 @@ async function connectBluesky(env, userId, input) {
 async function listChannels(env, userId) {
   let rows;
   if (!env.DB) rows = memory.channels.filter(c => c.user_id === userId);
-  else { await ensureSchema(env); rows = (await env.DB.prepare('SELECT user_id,platform,handle,created_at,updated_at FROM channel_connections WHERE user_id=? ORDER BY platform').bind(userId).all()).results; }
-  const out = rows.map(r => ({ platform: r.platform, handle: r.handle, connected: true, source: 'connection', created_at: r.created_at }));
+  else { await ensureSchema(env); rows = (await env.DB.prepare('SELECT user_id,platform,handle,created_at,updated_at,external_user_id,expires_at,status FROM channel_connections WHERE user_id=? ORDER BY platform').bind(userId).all()).results; }
+  const out = rows.map(r => ({ platform: r.platform, handle: r.handle, username: r.handle,
+    connected: (r.status || 'connected') === 'connected', status: r.status || 'connected',
+    needs_reconnect: r.status === 'needs_reconnect', expires_at: r.expires_at || null,
+    source: 'connection', created_at: r.created_at }));
   if (userId === OWNER_ID && env.BLUESKY_HANDLE && env.BLUESKY_APP_PASSWORD && !out.some(c => c.platform === 'bluesky')) {
     out.push({ platform: 'bluesky', handle: env.BLUESKY_HANDLE, connected: true, source: 'env', created_at: null });
   }
@@ -366,6 +379,257 @@ async function disconnectChannel(env, userId, platform) {
 }
 
 
+
+// ---- Threads (Meta) channel: OAuth + container publish ----
+// Mirrors the Bluesky per-user connection model: each user connects their own
+// Threads account, the long-lived access token (~60 days) is AES-GCM encrypted
+// in channel_connections (platform='threads', handle=username,
+// external_user_id=Threads user id, expires_at tracked, status flips to
+// 'needs_reconnect' when refresh fails). Until THREADS_APP_ID/SECRET are set
+// (Meta app not created yet) everything degrades with THREADS_NOT_CONFIGURED.
+const THREADS_GRAPH = 'https://graph.threads.net';
+const THREADS_DEFAULT_REDIRECT = 'https://loopcast.qq596337481.workers.dev/auth/threads/callback';
+const THREADS_SCOPES = 'threads_basic,threads_content_publish,threads_manage_insights';
+const THREADS_TEXT_LIMIT = 500;
+const threadsConfigured = (env) => Boolean(env.THREADS_APP_ID && env.THREADS_APP_SECRET);
+const threadsRedirectUri = (env) => env.THREADS_REDIRECT_URI || THREADS_DEFAULT_REDIRECT;
+function threadsNotConfigured() {
+  return Object.assign(new Error('THREADS_NOT_CONFIGURED: Threads app is not set up yet (set THREADS_APP_ID and THREADS_APP_SECRET secrets after creating the Meta app)'), { status: 503 });
+}
+function validateThreadsText(body, channels) {
+  if ((channels || []).includes('threads') && Array.from(String(body || '')).length > THREADS_TEXT_LIMIT) {
+    throw Object.assign(new Error('THREADS_TEXT_TOO_LONG: Threads posts are limited to ' + THREADS_TEXT_LIMIT
+      + ' characters (this body is ' + Array.from(String(body)).length + '); shorten it or remove the threads channel'), { status: 400 });
+  }
+}
+// Signed OAuth state: base64url(payload).base64url(HMAC-SHA256). Payload binds
+// the flow to the logged-in user + session and expires in 10 minutes, so the
+// callback needs no cookie/session header (Meta redirects the browser).
+async function hmacB64(env, text) {
+  const secret = encryptionSecret(env);
+  if (!secret) throw Object.assign(new Error('ENCRYPTION_NOT_CONFIGURED: set ENCRYPTION_KEY secret before connecting Threads'), { status: 503 });
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode('loopcast-oauth-state-v1:' + secret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return b64url(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(text)));
+}
+async function makeThreadsState(env, user) {
+  const payload = b64url(new TextEncoder().encode(JSON.stringify({
+    uid: user.id, sid: user.session_id || null, exp: Date.now() + 10 * 60e3, nonce: randomToken(16)
+  })));
+  return payload + '.' + await hmacB64(env, payload);
+}
+async function verifyThreadsState(env, state) {
+  const parts = String(state || '').split('.');
+  if (parts.length !== 2) return null;
+  if (!timingSafeEqual(await hmacB64(env, parts[0]).catch(() => ''), parts[1])) return null;
+  let payload;
+  try { payload = JSON.parse(new TextDecoder().decode(unb64url(parts[0]))); } catch (e) { return null; }
+  if (!payload.uid || !payload.exp || payload.exp < Date.now()) return null;
+  // The session that started the flow must still be alive.
+  if (payload.sid) {
+    let session = null;
+    if (!env.DB) session = memory.sessions.find(x => x.id === payload.sid && x.user_id === payload.uid && !x.revoked_at && x.expires_at > now()) || null;
+    else { await ensureSchema(env); session = await env.DB.prepare('SELECT id FROM sessions WHERE id=? AND user_id=? AND revoked_at IS NULL AND expires_at>?').bind(payload.sid, payload.uid, now()).first(); }
+    if (!session) return null;
+  }
+  return payload;
+}
+async function threadsAuthorizeUrl(env, user) {
+  if (!threadsConfigured(env)) throw threadsNotConfigured();
+  const qs = new URLSearchParams({
+    client_id: env.THREADS_APP_ID, redirect_uri: threadsRedirectUri(env),
+    scope: THREADS_SCOPES, response_type: 'code', state: await makeThreadsState(env, user)
+  });
+  return 'https://threads.net/oauth/authorize?' + qs.toString();
+}
+async function saveChannelConnection(env, row) {
+  row.updated_at = now();
+  if (!env.DB) {
+    const i = memory.channels.findIndex(c => c.user_id === row.user_id && c.platform === row.platform);
+    if (i >= 0) { row.created_at = memory.channels[i].created_at; memory.channels[i] = row; } else memory.channels.unshift(row);
+  } else {
+    await ensureSchema(env);
+    await env.DB.prepare(`INSERT INTO channel_connections(user_id,platform,handle,secret_encrypted,created_at,updated_at,external_user_id,expires_at,status)
+      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,platform) DO UPDATE SET handle=excluded.handle,
+      secret_encrypted=excluded.secret_encrypted, updated_at=excluded.updated_at,
+      external_user_id=excluded.external_user_id, expires_at=excluded.expires_at, status=excluded.status`)
+      .bind(row.user_id, row.platform, row.handle, row.secret_encrypted, row.created_at, row.updated_at,
+        row.external_user_id || null, row.expires_at || null, row.status || 'connected').run();
+  }
+  return row;
+}
+async function threadsGraphError(res, what) {
+  let detail = '';
+  try { const d = await res.json(); detail = (d && d.error && (d.error.message || d.error.code)) || ''; } catch (e) {}
+  return new Error('THREADS_API_ERROR: ' + what + ' failed (' + res.status + (detail ? ': ' + detail : '') + ')');
+}
+// Callback: code -> short-lived token -> long-lived token (60d) -> profile.
+async function connectThreads(env, code, state) {
+  if (!threadsConfigured(env)) throw threadsNotConfigured();
+  const payload = await verifyThreadsState(env, state);
+  if (!payload) throw Object.assign(new Error('THREADS_OAUTH_STATE_INVALID: state missing, expired or session ended; start again from Settings'), { status: 400 });
+  if (!code) throw Object.assign(new Error('THREADS_OAUTH_NO_CODE: Meta did not return an authorization code'), { status: 400 });
+  const tokenRes = await fetch(THREADS_GRAPH + '/oauth/access_token', {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: env.THREADS_APP_ID, client_secret: env.THREADS_APP_SECRET,
+      grant_type: 'authorization_code', redirect_uri: threadsRedirectUri(env), code
+    }).toString()
+  });
+  if (!tokenRes.ok) throw await threadsGraphError(tokenRes, 'code exchange');
+  const short = await tokenRes.json();
+  if (!short.access_token) throw new Error('THREADS_API_ERROR: code exchange returned no access_token');
+  // Exchange for a long-lived token; fall back to the short-lived one (with a
+  // short expiry) rather than failing the whole connect.
+  let accessToken = short.access_token, expiresIn = short.expires_in || 3600;
+  const longQs = new URLSearchParams({ grant_type: 'th_exchange_token', client_secret: env.THREADS_APP_SECRET, access_token: short.access_token });
+  const longRes = await fetch(THREADS_GRAPH + '/access_token?' + longQs.toString()).catch(() => null);
+  if (longRes && longRes.ok) {
+    const long = await longRes.json().catch(() => null);
+    if (long && long.access_token) { accessToken = long.access_token; expiresIn = long.expires_in || 60 * 86400; }
+  }
+  const profileRes = await fetch(THREADS_GRAPH + '/v1.0/me?fields=id,username&access_token=' + encodeURIComponent(accessToken));
+  if (!profileRes.ok) throw await threadsGraphError(profileRes, 'profile fetch');
+  const profile = await profileRes.json();
+  const row = await saveChannelConnection(env, {
+    user_id: payload.uid, platform: 'threads',
+    handle: profile.username || String(profile.id || short.user_id || ''),
+    secret_encrypted: await encryptSecret(env, accessToken),
+    created_at: now(), updated_at: now(),
+    external_user_id: String(profile.id || short.user_id || ''),
+    expires_at: new Date(Date.now() + expiresIn * 1000).toISOString(),
+    status: 'connected'
+  });
+  await log(env, 'channel_connected', { platform: 'threads', handle: row.handle, expires_at: row.expires_at }, null, payload.uid);
+  return { platform: 'threads', handle: row.handle, connected: true, expires_at: row.expires_at };
+}
+// Refresh a long-lived token (valid >24h, <60d). Returns the live token or
+// throws; failures mark the connection needs_reconnect so the console prompts.
+async function refreshThreadsToken(env, conn) {
+  const current = await decryptSecret(env, conn.secret_encrypted);
+  const qs = new URLSearchParams({ grant_type: 'th_refresh_token', access_token: current });
+  const res = await fetch(THREADS_GRAPH + '/refresh_access_token?' + qs.toString()).catch(() => null);
+  if (!res || !res.ok) {
+    await saveChannelConnection(env, { ...conn, status: 'needs_reconnect' }).catch(() => {});
+    await log(env, 'channel_needs_reconnect', { platform: 'threads', handle: conn.handle }, null, conn.user_id).catch(() => {});
+    throw new Error('THREADS_TOKEN_EXPIRED: Threads token refresh failed; reconnect Threads in Settings');
+  }
+  const data = await res.json();
+  const expiresIn = data.expires_in || 60 * 86400;
+  await saveChannelConnection(env, {
+    ...conn, secret_encrypted: await encryptSecret(env, data.access_token),
+    expires_at: new Date(Date.now() + expiresIn * 1000).toISOString(), status: 'connected'
+  });
+  await log(env, 'channel_token_refreshed', { platform: 'threads', handle: conn.handle }, null, conn.user_id).catch(() => {});
+  return data.access_token;
+}
+// Live credentials for publishing/metrics; refreshes on use when <7d remain.
+async function threadsCredentials(env, userId) {
+  if (!threadsConfigured(env)) return null;
+  const conn = await getChannelConnection(env, userId, 'threads').catch(() => null);
+  if (!conn || conn.status === 'needs_reconnect' || !conn.external_user_id) return null;
+  let token = await decryptSecret(env, conn.secret_encrypted);
+  const msLeft = conn.expires_at ? new Date(conn.expires_at).getTime() - Date.now() : Infinity;
+  if (msLeft < 7 * 86400e3) token = await refreshThreadsToken(env, conn); // throws THREADS_TOKEN_EXPIRED
+  return { user_id: conn.external_user_id, username: conn.handle, access_token: token, expires_at: conn.expires_at };
+}
+// Daily cron sweep: refresh every Threads token expiring within 7 days.
+async function refreshExpiringThreadsTokens(env) {
+  if (!threadsConfigured(env)) return { checked: 0, refreshed: 0, needs_reconnect: 0, configured: false };
+  let rows;
+  if (!env.DB) rows = memory.channels.filter(c => c.platform === 'threads');
+  else { await ensureSchema(env); rows = (await env.DB.prepare("SELECT * FROM channel_connections WHERE platform='threads'").all()).results; }
+  const soon = Date.now() + 7 * 86400e3;
+  const due = rows.filter(c => c.status !== 'needs_reconnect' && c.expires_at && new Date(c.expires_at).getTime() < soon);
+  let refreshed = 0, failed = 0;
+  for (const conn of due) {
+    try { await refreshThreadsToken(env, conn); refreshed++; } catch (e) { failed++; }
+  }
+  return { checked: due.length, refreshed, needs_reconnect: failed, configured: true };
+}
+function threadsMediaUrl(env, meta) {
+  // Threads fetches image_url server-side: external media keeps its original
+  // URL; KV media is served from our public /api/media/:id route.
+  if (meta.source === 'url') return validateExternalUrl(meta.external_url).href;
+  const base = String(env.PUBLIC_BASE_URL || 'https://loopcast.qq596337481.workers.dev').replace(/\/$/, '');
+  return base + '/api/media/' + meta.id;
+}
+async function threadsContainer(env, creds, params) {
+  const qs = new URLSearchParams({ ...params, access_token: creds.access_token });
+  const res = await fetch(THREADS_GRAPH + '/v1.0/' + encodeURIComponent(creds.user_id) + '/threads?' + qs.toString(), { method: 'POST' });
+  if (!res.ok) throw await threadsGraphError(res, 'container create');
+  const data = await res.json();
+  if (!data.id) throw new Error('THREADS_API_ERROR: container create returned no id');
+  return data.id;
+}
+async function waitThreadsContainer(env, creds, containerId) {
+  const pollMs = Math.max(0, parseInt(env.THREADS_POLL_MS ?? '2000', 10) || 0);
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const res = await fetch(THREADS_GRAPH + '/v1.0/' + encodeURIComponent(containerId)
+      + '?fields=status,error_message&access_token=' + encodeURIComponent(creds.access_token)).catch(() => null);
+    if (res && res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (data.status === 'FINISHED') return;
+      if (data.status === 'ERROR' || data.status === 'EXPIRED') {
+        throw new Error('THREADS_CONTAINER_' + data.status + ': ' + (data.error_message || 'media container failed'));
+      }
+    }
+    if (pollMs) await new Promise(r => setTimeout(r, pollMs));
+  }
+  throw new Error('THREADS_CONTAINER_PROCESSING: container still processing; will retry');
+}
+async function publishThreads(env, p) {
+  const creds = await threadsCredentials(env, p.user_id || OWNER_ID);
+  if (!creds) throw new Error(threadsConfigured(env)
+    ? 'THREADS_NOT_CONNECTED: connect Threads in Settings'
+    : 'THREADS_NOT_CONFIGURED: Threads app is not set up yet');
+  validateThreadsText(p.body, ['threads']);
+  const mediaIds = parseMediaIds(p.media_ids);
+  let containerId;
+  if (!mediaIds.length) {
+    containerId = await threadsContainer(env, creds, { media_type: 'TEXT', text: p.body });
+  } else {
+    const urls = [];
+    for (const mid of mediaIds) {
+      const meta = await getMediaMeta(env, mid, p.user_id || OWNER_ID);
+      if (!meta) throw new Error('MEDIA_NOT_FOUND: media ' + mid + ' metadata missing');
+      urls.push(threadsMediaUrl(env, meta));
+    }
+    if (urls.length === 1) {
+      containerId = await threadsContainer(env, creds, { media_type: 'IMAGE', image_url: urls[0], text: p.body });
+    } else {
+      const children = [];
+      for (const u of urls) children.push(await threadsContainer(env, creds, { media_type: 'IMAGE', image_url: u, is_carousel_item: 'true' }));
+      containerId = await threadsContainer(env, creds, { media_type: 'CAROUSEL', children: children.join(','), text: p.body });
+    }
+  }
+  await waitThreadsContainer(env, creds, containerId);
+  const pubQs = new URLSearchParams({ creation_id: containerId, access_token: creds.access_token });
+  const pubRes = await fetch(THREADS_GRAPH + '/v1.0/' + encodeURIComponent(creds.user_id) + '/threads_publish?' + pubQs.toString(), { method: 'POST' });
+  if (!pubRes.ok) throw await threadsGraphError(pubRes, 'publish');
+  const published = await pubRes.json();
+  if (!published.id) throw new Error('THREADS_API_ERROR: publish returned no id');
+  let permalink = null;
+  const linkRes = await fetch(THREADS_GRAPH + '/v1.0/' + encodeURIComponent(published.id)
+    + '?fields=permalink&access_token=' + encodeURIComponent(creds.access_token)).catch(() => null);
+  if (linkRes && linkRes.ok) permalink = (await linkRes.json().catch(() => ({}))).permalink || null;
+  return { external_id: String(published.id), permalink };
+}
+async function threadsInsights(env, userId, threadsPostId) {
+  const creds = await threadsCredentials(env, userId);
+  if (!creds) return null;
+  const qs = new URLSearchParams({ metric: 'likes,replies,reposts,quotes,views', access_token: creds.access_token });
+  const res = await fetch(THREADS_GRAPH + '/v1.0/' + encodeURIComponent(threadsPostId) + '/insights?' + qs.toString());
+  if (!res.ok) throw await threadsGraphError(res, 'insights');
+  const data = await res.json();
+  const byName = {};
+  for (const item of (data.data || [])) {
+    const v = item.values && item.values[0] && item.values[0].value;
+    byName[item.name] = typeof v === 'number' ? v : 0;
+  }
+  return { likes: byName.likes || 0, reposts: byName.reposts || 0, replies: byName.replies || 0, quotes: byName.quotes || 0 };
+}
+
 // ---- Media (images): layered storage ----
 // Default: external URL media (agent hosts the file, we store only the link).
 // Fallback: uploaded bytes in Workers KV (MEDIA_KV). Metadata in D1/memory.
@@ -380,6 +644,8 @@ function parseMediaIds(v) {
 }
 function decoratePost(p) {
   if (!p) return p;
+  if (typeof p.external_ids === 'string') { try { p.external_ids = JSON.parse(p.external_ids || '{}'); } catch (e) { p.external_ids = {}; } }
+  if (!p.external_ids || typeof p.external_ids !== 'object') p.external_ids = {};
   p.media_ids = parseMediaIds(p.media_ids);
   p.media_urls = p.media_ids.map(id => '/api/media/' + id);
   return p;
@@ -689,12 +955,13 @@ async function savePost(env, p) {
   await ensureMediaSchema(env);
   decoratePost(p);
   p.user_id = p.user_id || OWNER_ID;
-  await env.DB.prepare(`INSERT INTO posts(id,title,body,channels,media_ids,scheduled_at,status,source,external_id,error,attempts,reject_reason,approved_at,published_at,created_at,updated_at,user_id)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,body=excluded.body,channels=excluded.channels,media_ids=excluded.media_ids,
-    scheduled_at=excluded.scheduled_at,status=excluded.status,source=excluded.source,external_id=excluded.external_id,error=excluded.error,attempts=excluded.attempts,
+  await env.DB.prepare(`INSERT INTO posts(id,title,body,channels,media_ids,scheduled_at,status,source,external_id,external_ids,error,attempts,reject_reason,approved_at,published_at,created_at,updated_at,user_id)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,body=excluded.body,channels=excluded.channels,media_ids=excluded.media_ids,
+    scheduled_at=excluded.scheduled_at,status=excluded.status,source=excluded.source,external_id=excluded.external_id,external_ids=excluded.external_ids,error=excluded.error,attempts=excluded.attempts,
     reject_reason=excluded.reject_reason,approved_at=excluded.approved_at,published_at=excluded.published_at,updated_at=excluded.updated_at
     WHERE posts.user_id=excluded.user_id`)
-    .bind(p.id, p.title, p.body, JSON.stringify(p.channels), JSON.stringify(p.media_ids), p.scheduled_at, p.status, p.source, p.external_id || null, p.error || null, p.attempts || 0,
+    .bind(p.id, p.title, p.body, JSON.stringify(p.channels), JSON.stringify(p.media_ids), p.scheduled_at, p.status, p.source, p.external_id || null,
+      JSON.stringify(p.external_ids || {}), p.error || null, p.attempts || 0,
       p.reject_reason || null, p.approved_at || null, p.published_at || null, p.created_at, p.updated_at, p.user_id).run();
   return p;
 }
@@ -779,9 +1046,22 @@ async function platformStatus(env, userId = OWNER_ID) {
   const envFallback = userId === OWNER_ID && env.BLUESKY_HANDLE && env.BLUESKY_APP_PASSWORD;
   const bluesky = Boolean(conn || envFallback);
   const handle = conn ? conn.handle : envFallback ? env.BLUESKY_HANDLE : null;
+  const tConn = await getChannelConnection(env, userId, 'threads').catch(() => null);
+  const tConfigured = threadsConfigured(env);
+  const tConnected = Boolean(tConn && tConn.status !== 'needs_reconnect');
+  const threads = {
+    id: 'threads', name: 'Threads', connected: tConnected, configured: tConfigured,
+    handle: tConn ? tConn.handle : null, username: tConn ? tConn.handle : null,
+    expires_at: tConn ? (tConn.expires_at || null) : null,
+    needs_reconnect: Boolean(tConn && tConn.status === 'needs_reconnect'),
+    note: !tConfigured ? 'Beta — setup pending: Meta app not configured yet (THREADS_NOT_CONFIGURED)'
+      : tConn && tConn.status === 'needs_reconnect' ? 'Beta — token expired, reconnect Threads below'
+      : tConnected ? 'Beta — connected as @' + tConn.handle + (tConn.expires_at ? ', token expires ' + tConn.expires_at.slice(0, 10) : '')
+      : 'Beta — connect your Threads account below'
+  };
   return [
     { id: 'bluesky', name: 'Bluesky', connected: bluesky, handle, note: bluesky ? 'Connected as ' + handle : 'Connect your Bluesky handle + app password below' },
-    { id: 'threads', name: 'Threads', connected: false, note: 'Not connected — Meta developer review required' },
+    threads,
     { id: 'x', name: 'X', connected: false, note: 'Not connected — API access required' },
     { id: 'facebook', name: 'Facebook', connected: false, note: 'Not connected — Meta developer review required' },
     { id: 'instagram', name: 'Instagram', connected: false, note: 'Not connected — Meta developer review required' },
@@ -825,6 +1105,7 @@ async function createPost(env, input, source = 'api', userId = OWNER_ID) {
     : memory.posts.filter(x => x.created_at >= dayStart && (x.user_id || OWNER_ID) === userId).length;
   if (todayCount >= cap) throw Object.assign(new Error('daily post cap reached (' + cap + ')'), { status: 429 });
   const channels = (Array.isArray(input.channels) ? input.channels : ['bluesky']).filter(c => CHANNELS.includes(c));
+  validateThreadsText(body, channels.length ? channels : ['bluesky']);
   const mediaIds = input.media_ids !== undefined ? await validateMediaIds(env, input.media_ids, userId) : [];
   const p = {
     id: uid(),
@@ -835,7 +1116,7 @@ async function createPost(env, input, source = 'api', userId = OWNER_ID) {
     scheduled_at: when,
     status: initialStatus(settings.approval_mode, body, input.source || source), attempts: 0,
     source: input.source || source,
-    external_id: null, error: null, reject_reason: null, approved_at: null, published_at: null,
+    external_id: null, external_ids: {}, error: null, reject_reason: null, approved_at: null, published_at: null,
     created_at: now(), updated_at: now(), user_id: userId
   };
   await savePost(env, p);
@@ -890,6 +1171,7 @@ async function updatePost(env, id, input, source = 'api', userId = OWNER_ID) {
     next.scheduled_at = validTime(input.scheduled_at);
     if (!next.scheduled_at) throw Object.assign(new Error('scheduled_at must be ISO 8601'), { status: 400 });
   }
+  validateThreadsText(next.body, next.channels);
   const fields = ['title', 'body', 'channels', 'media_ids', 'scheduled_at']
     .filter(f => JSON.stringify(next[f]) !== JSON.stringify(p[f]));
   if (!fields.length) return decoratePost(p); // no-op edit: nothing changed, no log noise
@@ -981,27 +1263,55 @@ async function publishDue(env, userId = null) {
       if (p.status !== 'scheduled') continue;
       p.status = 'publishing';
     }
-    try {
-      if (p.channels.includes('bluesky') && await blueskyCredentials(env, p.user_id || OWNER_ID).catch(() => null)) {
-        p.external_id = await publishBluesky(env, p);
-        p.status = 'published'; p.published_at = now();
-      } else {
-        p.status = 'ready'; // no connected channel yet: human/agent publishes manually
-      }
+    p.external_ids = p.external_ids && typeof p.external_ids === 'object' ? p.external_ids : {};
+    // Connected publishable channels only; channels already published on an
+    // earlier partial attempt are skipped so retries never double-post.
+    const targets = [];
+    if (p.channels.includes('bluesky') && !p.external_ids.bluesky
+      && await blueskyCredentials(env, p.user_id || OWNER_ID).catch(() => null)) targets.push('bluesky');
+    if (p.channels.includes('threads') && !p.external_ids.threads
+      && await getChannelConnection(env, p.user_id || OWNER_ID, 'threads').catch(() => null)) targets.push('threads');
+    const alreadyPublished = Boolean(p.external_ids.bluesky || p.external_ids.threads);
+    if (!targets.length && !alreadyPublished) {
+      p.status = 'ready'; // no connected channel yet: human/agent publishes manually
       p.error = null;
-    } catch (e) {
-      p.attempts = (p.attempts || 0) + 1;
-      p.error = String(e.message || e);
-      if (p.attempts < 3) { // retry at +5m, then +15m
-        p.status = 'scheduled';
-        p.scheduled_at = new Date(Date.now() + (p.attempts === 1 ? 5 : 15) * 60e3).toISOString();
-      } else p.status = 'failed';
+    } else {
+      const failures = [];
+      for (const channel of targets) {
+        try {
+          if (channel === 'bluesky') {
+            p.external_ids.bluesky = await publishBluesky(env, p);
+          } else {
+            const r = await publishThreads(env, p);
+            p.external_ids.threads = r.external_id;
+            if (r.permalink) p.external_ids.threads_url = r.permalink;
+          }
+        } catch (e) { failures.push(channel + ': ' + String(e.message || e)); }
+      }
+      // external_id stays the primary receipt id (Bluesky uri preferred for
+      // back-compat); external_ids carries every channel's id + permalink.
+      p.external_id = p.external_ids.bluesky || p.external_ids.threads || p.external_id || null;
+      if (!failures.length) {
+        p.status = 'published'; p.published_at = now(); p.error = null;
+      } else if (p.external_ids.bluesky || p.external_ids.threads) {
+        // Partial success: keep the published receipt, surface the failure,
+        // never retry into a duplicate on the channel that went live.
+        p.status = 'published'; p.published_at = p.published_at || now();
+        p.error = 'PARTIAL_PUBLISH: ' + failures.join('; ');
+      } else {
+        p.attempts = (p.attempts || 0) + 1;
+        p.error = failures.join('; ');
+        if (p.attempts < 3) { // retry at +5m, then +15m
+          p.status = 'scheduled';
+          p.scheduled_at = new Date(Date.now() + (p.attempts === 1 ? 5 : 15) * 60e3).toISOString();
+        } else p.status = 'failed';
+      }
     }
     p.updated_at = now();
     await savePost(env, p);
     await log(env, p.status === 'published' ? 'published' : p.status === 'failed' ? 'failed' : p.status === 'ready' ? 'ready_manual' : 'publish_retry',
-      { title: p.title, status: p.status, external_id: p.external_id, attempts: p.attempts, error: p.error ? { code: (/^(MEDIA_[A-Z_]+)/.exec(p.error) || [])[1] || 'PUBLISH_ERROR', message: p.error } : null }, p.id, p.user_id || OWNER_ID);
-    out.push(p);
+      { title: p.title, status: p.status, external_id: p.external_id, external_ids: p.external_ids, attempts: p.attempts, error: p.error ? { code: (/^([A-Z_]+):/.exec(p.error) || [])[1] || 'PUBLISH_ERROR', message: p.error } : null }, p.id, p.user_id || OWNER_ID);
+    out.push(decoratePost(p));
   }
   return out;
 }
@@ -1031,7 +1341,9 @@ async function latestMetrics(env, userId = null) {
   return map;
 }
 async function externalUrl(env, p) {
-  const m = String(p.external_id || '').match(/^at:\/\/([^/]+)\/app\.bsky\.feed\.post\/([^/]+)$/);
+  const ids = p.external_ids && typeof p.external_ids === 'object' ? p.external_ids : {};
+  if (ids.threads_url) return ids.threads_url;
+  const m = String(ids.bluesky || p.external_id || '').match(/^at:\/\/([^/]+)\/app\.bsky\.feed\.post\/([^/]+)$/);
   if (!m) return null;
   const conn = await getChannelConnection(env, p.user_id || OWNER_ID, 'bluesky').catch(() => null);
   const handle = conn ? conn.handle : (p.user_id || OWNER_ID) === OWNER_ID ? env.BLUESKY_HANDLE : null;
@@ -1067,9 +1379,25 @@ async function collectMetrics(env, userId = null) {
       for (const p of chunk) results.push({ post_id: p.id, title: p.title, ok: false, error: String(e.message || e) });
     }
   }
+  // Threads insights (threads_manage_insights); skipped gracefully when the
+  // app/token is unavailable, failures recorded per post like Bluesky's.
+  const threadsPosts = (await listPosts(env, userId)).filter(p => p.status === 'published'
+    && p.external_ids && p.external_ids.threads);
+  for (const p of threadsPosts) {
+    try {
+      const ins = await threadsInsights(env, p.user_id || OWNER_ID, p.external_ids.threads);
+      if (!ins) { results.push({ post_id: p.id, title: p.title, ok: false, platform: 'threads', error: 'THREADS_NOT_CONNECTED: no live Threads token for insights' }); continue; }
+      const m = { id: uid(), post_id: p.id, platform: 'threads', ...ins, fetched_at: now() };
+      await saveMetric(env, m);
+      results.push({ post_id: p.id, title: p.title, ok: true, platform: 'threads', likes: m.likes, reposts: m.reposts, replies: m.replies, quotes: m.quotes, engagement: engagement(m), fetched_at: m.fetched_at });
+    } catch (e) {
+      results.push({ post_id: p.id, title: p.title, ok: false, platform: 'threads', error: String(e.message || e) });
+    }
+  }
   const updated = results.filter(r => r.ok).length;
-  if (userId) await log(env, 'metrics_collected', { checked: posts.length, updated }, null, userId);
-  return { collected_at: now(), checked: posts.length, updated, results };
+  const checked = posts.length + threadsPosts.length;
+  if (userId) await log(env, 'metrics_collected', { checked, updated }, null, userId);
+  return { collected_at: now(), checked, updated, results };
 }
 
 async function dailyReport(env, userId = OWNER_ID) {
@@ -1086,7 +1414,7 @@ async function dailyReport(env, userId = OWNER_ID) {
     return {
       id: p.id, title: p.title, status: p.status, channels: p.channels,
       scheduled_at: p.scheduled_at, published_at: p.published_at || null,
-      external_id: p.external_id || null, external_url: urlByPost[p.id] || null,
+      external_id: p.external_id || null, external_ids: p.external_ids || {}, external_url: urlByPost[p.id] || null,
       media_ids: parseMediaIds(p.media_ids), media_urls: parseMediaIds(p.media_ids).map(id => '/api/media/' + id),
       metrics: m ? { likes: m.likes, reposts: m.reposts, replies: m.replies, quotes: m.quotes, engagement: engagement(m), fetched_at: m.fetched_at } : null
     };
@@ -1139,7 +1467,7 @@ async function dailyReport(env, userId = OWNER_ID) {
 }
 
 const TOOLS = [
-  { name: 'create_post', description: 'Create and schedule a post for the personal agent hub. For images, register an external image URL first via REST POST /api/media/url (preferred; Loopcast stores only the link) or upload via POST /api/media (KV fallback), then pass the returned ids as media_ids (max 4).', inputSchema: { type: 'object', properties: { title: { type: 'string' }, body: { type: 'string' }, channels: { type: 'array', items: { type: 'string' } }, scheduled_at: { type: 'string', description: 'ISO 8601 UTC' }, media_ids: { type: 'array', items: { type: 'string' }, description: 'Media ids from POST /api/media/url or POST /api/media, max 4' } }, required: ['body'] } },
+  { name: 'create_post', description: 'Create and schedule a post for the personal agent hub. Channels: bluesky (300 chars) and threads (500 chars, Beta — only publishes when the user connected Threads in Settings) publish for real; other channels land manual-ready. Bodies over 500 chars with threads selected are rejected (THREADS_TEXT_TOO_LONG). For images, register an external image URL first via REST POST /api/media/url (preferred; Loopcast stores only the link) or upload via POST /api/media (KV fallback), then pass the returned ids as media_ids (max 4).', inputSchema: { type: 'object', properties: { title: { type: 'string' }, body: { type: 'string' }, channels: { type: 'array', items: { type: 'string' } }, scheduled_at: { type: 'string', description: 'ISO 8601 UTC' }, media_ids: { type: 'array', items: { type: 'string' }, description: 'Media ids from POST /api/media/url or POST /api/media, max 4' } }, required: ['body'] } },
   { name: 'list_queue', description: 'List scheduled and recent posts', inputSchema: { type: 'object', properties: {} } },
   { name: 'reschedule_post', description: 'Move a post to a new time', inputSchema: { type: 'object', properties: { id: { type: 'string' }, scheduled_at: { type: 'string' } }, required: ['id', 'scheduled_at'] } },
   { name: 'update_post', description: 'Edit an unpublished post: any subset of title, body, channels, media_ids (max 4, from POST /api/media/url or /api/media), scheduled_at. Published posts cannot be edited. Content edits to a scheduled post re-run the approval policy and may return it to pending_approval.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' }, body: { type: 'string' }, channels: { type: 'array', items: { type: 'string' } }, scheduled_at: { type: 'string', description: 'ISO 8601 UTC' }, media_ids: { type: 'array', items: { type: 'string' }, description: 'Replacement media ids, max 4; empty array removes images' } }, required: ['id'] } },
@@ -1149,7 +1477,7 @@ const TOOLS = [
   { name: 'get_post_status', description: 'Get one post status (pending_approval/scheduled/published/failed/rejected)', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
   { name: 'get_receipt', description: 'Get full lifecycle receipt (audit events) for one post', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
   { name: 'get_daily_report', description: 'Daily report: counts, last-24h published with engagement metrics, top post, upcoming, failures, recommendations. Read every morning and adjust topics/timing.', inputSchema: { type: 'object', properties: {} } },
-  { name: 'collect_metrics', description: 'Collect fresh engagement metrics (likes/reposts/replies/quotes) for published Bluesky posts now', inputSchema: { type: 'object', properties: {} } }
+  { name: 'collect_metrics', description: 'Collect fresh engagement metrics (likes/reposts/replies/quotes) for published Bluesky and Threads posts now', inputSchema: { type: 'object', properties: {} } }
 ];
 
 async function mcp(env, body, user) {
@@ -1169,7 +1497,7 @@ async function mcp(env, body, user) {
     else if (name === 'delete_post') result = (await deletePost(env, args.id, userId)) || { error: 'not found' };
     else if (name === 'publish_due') result = await publishDue(env, userId);
     else if (name === 'get_logs') result = await listLogs(env, userId);
-    else if (name === 'get_post_status') { const p = await getPost(env, args.id, userId); result = p ? { id: p.id, status: p.status, scheduled_at: p.scheduled_at, external_id: p.external_id, error: p.error, reject_reason: p.reject_reason, media_ids: p.media_ids, media_urls: p.media_urls } : { error: 'not found' }; }
+    else if (name === 'get_post_status') { const p = await getPost(env, args.id, userId); result = p ? { id: p.id, status: p.status, scheduled_at: p.scheduled_at, external_id: p.external_id, external_ids: p.external_ids, error: p.error, reject_reason: p.reject_reason, media_ids: p.media_ids, media_urls: p.media_urls } : { error: 'not found' }; }
     else if (name === 'get_receipt') result = (await postReceipt(env, args.id, userId)) || { error: 'not found' };
     else if (name === 'get_daily_report') result = await dailyReport(env, userId);
     else if (name === 'collect_metrics') result = await collectMetrics(env, userId);
@@ -1299,7 +1627,7 @@ export default {
     if (req.method === 'OPTIONS') return json({});
     if (url.pathname === '/') return new Response(LANDING_HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
     if (url.pathname === '/app') return new Response(HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
-    if (url.pathname === '/health') return json({ ok: true, storage: env.DB ? 'd1' : 'memory-demo', media_storage: env.MEDIA_KV ? 'kv+url' : 'url-only', time: now() });
+    if (url.pathname === '/health') return json({ ok: true, storage: env.DB ? 'd1' : 'memory-demo', media_storage: env.MEDIA_KV ? 'kv+url' : 'url-only', threads: threadsConfigured(env) ? 'configured' : 'not-configured', time: now() });
     const mediaFile = url.pathname.match(/^\/api\/media\/([^/]+)$/);
     if (mediaFile && req.method === 'GET') {
       // Public preview/platform fetch: unguessable uuid id, no key required.
@@ -1315,6 +1643,17 @@ export default {
     }
     if (url.pathname === '/api/auth/login' && req.method === 'POST') {
       return json(await loginUser(env, await req.json().catch(() => ({}))));
+    }
+    if (url.pathname === '/auth/threads/callback' && req.method === 'GET') {
+      // Meta redirects the browser here; the signed state identifies the user.
+      try {
+        if (url.searchParams.get('error')) throw new Error('THREADS_OAUTH_DENIED: ' + (url.searchParams.get('error_description') || url.searchParams.get('error')));
+        const out = await connectThreads(env, url.searchParams.get('code'), url.searchParams.get('state'));
+        return new Response(null, { status: 302, headers: { location: '/app?threads=connected&handle=' + encodeURIComponent(out.handle) } });
+      } catch (e) {
+        const code = (/^([A-Z_]+):/.exec(String(e.message || e)) || [])[1] || 'THREADS_CONNECT_FAILED';
+        return new Response(null, { status: 302, headers: { location: '/app?threads=error&reason=' + encodeURIComponent(code) } });
+      }
     }
     const user = await resolveUser(req, env);
     if (!user) return json({ error: 'unauthorized' }, 401);
@@ -1342,6 +1681,12 @@ export default {
     }
     if (url.pathname === '/api/channels' && req.method === 'GET') {
       return json(await listChannels(env, userId));
+    }
+    if (url.pathname === '/auth/threads/start' && req.method === 'GET') {
+      requireSession(user); // API keys cannot connect channel credentials
+      const authorizeUrl = await threadsAuthorizeUrl(env, user); // 503 THREADS_NOT_CONFIGURED until Meta app exists
+      if (url.searchParams.get('format') === 'json') return json({ authorize_url: authorizeUrl });
+      return new Response(null, { status: 302, headers: { location: authorizeUrl } });
     }
     if (url.pathname === '/api/channels/bluesky' && req.method === 'POST') {
       requireSession(user);
@@ -1390,10 +1735,11 @@ export default {
       const mode = url.searchParams.get('mode') || 'all';
       const nowSec = Math.floor(Date.now() / 1000);
       const out = {};
-      out.hub = await publishDue(env);
+      if (mode === 'all' || mode === 'hub') out.hub = await publishDue(env);
       if (env.DB && (mode === 'all' || mode === 'schedule')) out.schedule = await runScheduleCron(env, nowSec);
       if (env.DB && (mode === 'all' || mode === 'loopback')) out.loopback = await runYoutubeLoopbackCron(env, nowSec);
       if (mode === 'all' || mode === 'metrics') out.metrics = await collectMetrics(env);
+      if (mode === 'all' || mode === 'threads-refresh') out.threads_refresh = await refreshExpiringThreadsTokens(env);
       return json(out);
     }
     const legacy = await legacyRoutes(req, env, url, user);
@@ -1416,6 +1762,7 @@ export default {
     const nowSec = Math.floor(Date.now() / 1000);
     if (event.cron === '0 2 * * *') {
       ctx.waitUntil((async () => {
+        await refreshExpiringThreadsTokens(env).catch(() => {}); // keep 60d Threads tokens alive
         await collectMetrics(env); // daily engagement snapshots feed the report
         if (env.DB) await runYoutubeLoopbackCron(env, nowSec);
       })());
