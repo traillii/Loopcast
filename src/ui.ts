@@ -176,6 +176,7 @@ code{background:var(--color-muted);color:var(--color-navy);padding:2px 7px;borde
 <nav class="tabs" id="tabs">
 <button data-tab="calendar" class="active">Calendar</button>
 <button data-tab="approval">Approval queue</button>
+<button data-tab="comments">Comments</button>
 <button data-tab="create">Create post</button>
 <button data-tab="report">Daily report</button>
 <button data-tab="logs">Agent log</button>
@@ -198,6 +199,14 @@ code{background:var(--color-muted);color:var(--color-navy);padding:2px 7px;borde
 <div class="panel"><h2>Approval queue</h2>
 <p class="sub">Posts from your agent wait here when approval mode is review or manual. Links and price claims always need approval. Reject reasons are sent back to your agent in the receipt log.</p>
 <div id="approvalList"><p class="empty">Connect with your API key to load the queue.</p></div>
+</div>
+</section>
+
+<section id="tab-comments" style="display:none">
+<div class="panel"><h2>Comment inbox</h2>
+<p class="sub">Comments on your own published posts. Your agent drafts replies (review mode: they wait here for your approval); approve to send, edit the draft first, or ignore. Bluesky syncs via the public API. Threads comments need the threads_read_replies + threads_manage_replies permissions — if sync reports a permission error, add both in the Meta app and reconnect Threads in Settings.</p>
+<div class="bar"><button class="primary" id="syncCommentsBtn">Sync comments now</button><span id="commentsMsg"></span></div>
+<div id="commentsList"><p class="empty">Connect to load comments.</p></div>
 </div>
 </section>
 
@@ -294,7 +303,7 @@ code{background:var(--color-muted);color:var(--color-navy);padding:2px 7px;borde
 <h3>MCP config for your agent</h3>
 <pre class="config" id="mcpConfig"></pre>
 <div class="bar"><button data-copy="mcpConfig">Copy MCP config</button></div>
-<p class="sub">Images: register an external URL first (preferred): <code>POST /api/media/url</code> with <code>{"url":"https://…","alt":"…"}</code> — Loopcast stores only the link. Or upload to KV fallback: <code>POST /api/media</code> (multipart file, same key). Then create the post with <code>media_ids</code>. MCP tools: create_post, list_queue, reschedule_post, update_post, delete_post, publish_due, get_logs, get_post_status, get_receipt, get_daily_report, collect_metrics. Your agent submits content, you approve it here, Loopcast publishes at the scheduled time and your agent reads the receipt back.</p>
+<p class="sub">Images: register an external URL first (preferred): <code>POST /api/media/url</code> with <code>{"url":"https://…","alt":"…"}</code> — Loopcast stores only the link. Or upload to KV fallback: <code>POST /api/media</code> (multipart file, same key). Then create the post with <code>media_ids</code>. MCP tools: create_post, list_queue, reschedule_post, update_post, delete_post, publish_due, get_logs, get_post_status, get_receipt, get_daily_report, collect_metrics, list_comments, reply_comment. Your agent submits content, you approve it here, Loopcast publishes at the scheduled time and your agent reads the receipt back.</p>
 </div>
 </section>
 
@@ -418,6 +427,7 @@ async function loadAll(){
  await loadReport();
  await loadKeys();
  await loadChannels();
+ await loadComments();
 }
 function renderStats(){
  var n=function(s){return posts.filter(function(p){return p.status===s}).length};
@@ -597,6 +607,79 @@ function reportList(title, items, renderItem){
  if(!items.length)return h+'<p class="empty">None.</p>';
  return h+items.map(renderItem).join('');
 }
+var comments=[];
+async function loadComments(){
+ try{
+  comments=await (await api('/api/comments')).json();
+  renderComments();
+ }catch(e){
+  $('commentsList').innerHTML='<p class="empty">'+esc(String(e.message||e))+'</p>';
+ }
+}
+function renderComments(){
+ var list=$('commentsList');list.innerHTML='';
+ if(!comments.length){list.innerHTML='<p class="empty">No comments yet. Sync after publishing to pull in replies.</p>';return}
+ comments.forEach(function(c){
+  var item=document.createElement('div');item.className='queue-item';
+  var head=document.createElement('small');head.style.cssText='color:#2563eb;font-weight:800';
+  head.textContent=c.platform+' · @'+(c.author_handle||'unknown')+(c.author_name&&c.author_name!==c.author_handle?' ('+c.author_name+')':'')
+   +' · '+new Date(c.created_at).toLocaleString()+' · '+c.status;
+  var body=document.createElement('p');body.textContent=c.body;
+  item.appendChild(head);item.appendChild(body);
+  if(c.status==='replied'){
+   var done=document.createElement('p');done.className='sub';
+   done.textContent='Replied: '+(c.reply_body||'')+(c.reply_external_id?' ('+c.reply_external_id+')':'');
+   item.appendChild(done);
+  }else if(c.status==='ignored'){
+   var ig=document.createElement('p');ig.className='sub';ig.textContent='Ignored.';
+   item.appendChild(ig);
+  }else{
+   var draft=document.createElement('textarea');
+   draft.placeholder=c.platform==='threads'?'Reply draft (Threads, 500 chars)':'Reply draft (Bluesky, 300 chars)';
+   draft.value=c.reply_body||'';
+   var row=document.createElement('div');row.className='row';row.style.marginTop='8px';
+   var send=document.createElement('button');send.className='primary';
+   send.textContent=c.status==='drafted'?'Approve & send':'Send reply';
+   send.addEventListener('click',function(){sendCommentReply(c,draft.value)});
+   var ignore=document.createElement('button');ignore.className='danger';ignore.textContent='Ignore';
+   ignore.addEventListener('click',function(){ignoreCommentUi(c)});
+   row.appendChild(send);row.appendChild(ignore);
+   if(c.status==='drafted'){
+    var note=document.createElement('span');note.className='sub';note.textContent='Agent draft waiting for your approval.';
+    row.appendChild(note);
+   }
+   item.appendChild(draft);item.appendChild(row);
+  }
+  list.appendChild(item);
+ });
+}
+async function sendCommentReply(c,text){
+ if(!String(text||'').trim()){$('commentsMsg').textContent='Write a reply first.';return}
+ try{
+  var path=c.status==='drafted'?'/api/comments/'+c.id+'/approve':'/api/comments/'+c.id+'/reply';
+  var out=await (await api(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({body:text})})).json();
+  $('commentsMsg').textContent=out.status==='replied'?'Reply sent.':'Saved as draft for approval.';
+  await loadComments();
+ }catch(e){$('commentsMsg').textContent=String(e.message||e)}
+}
+async function ignoreCommentUi(c){
+ try{
+  await api('/api/comments/'+c.id+'/ignore',{method:'POST'});
+  $('commentsMsg').textContent='Comment ignored.';
+  await loadComments();
+ }catch(e){$('commentsMsg').textContent=String(e.message||e)}
+}
+async function syncCommentsNow(){
+ try{
+  $('commentsMsg').textContent='Syncing…';
+  var out=await (await api('/api/comments/sync',{method:'POST'})).json();
+  var perm=(out.results||[]).filter(function(r){return r.permission_required});
+  $('commentsMsg').textContent='Synced '+out.checked_posts+' post(s): '+out.found+' comment(s), '+out.created+' new.'
+   +(perm.length?' Threads replies need threads_read_replies + threads_manage_replies — add both in the Meta app and reconnect Threads.':'');
+  await loadComments();
+ }catch(e){$('commentsMsg').textContent=String(e.message||e)}
+}
+
 async function loadReport(){
  var r=await (await api('/api/report/daily')).json();
  $('reportSummary').textContent=r.summary;
@@ -796,7 +879,7 @@ async function saveSettings(){
 }
 function switchTab(name){
  document.querySelectorAll('#tabs button').forEach(function(b){b.classList.toggle('active',b.dataset.tab===name)});
- ['calendar','approval','create','report','logs','settings','connect'].forEach(function(t){
+ ['calendar','approval','comments','create','report','logs','settings','connect'].forEach(function(t){
   $('tab-'+t).style.display=t===name?'':'none';
  });
 }
@@ -870,6 +953,7 @@ $('editSaveBtn').addEventListener('click',saveEdit);
 $('editCancelBtn').addEventListener('click',closeEdit);
 $('editModal').addEventListener('click',function(e){if(e.target===$('editModal'))closeEdit()});
 $('collectBtn').addEventListener('click',collectMetricsNow);
+$('syncCommentsBtn').addEventListener('click',syncCommentsNow);
 $('reportRefreshBtn').addEventListener('click',function(){loadReport().catch(function(e){$('reportMsg').textContent=String(e.message||e)})});
 (function init(){
  $('mcpEndpoint').textContent=location.origin+'/mcp';

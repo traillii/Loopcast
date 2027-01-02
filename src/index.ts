@@ -29,7 +29,7 @@ export interface Env {
   YT_UPLOAD_COST?: string;
 }
 
-const memory = { posts: [], logs: [], settings: {}, metrics: [], media: [], users: [], apiKeys: [], sessions: [], channels: [] };
+const memory = { posts: [], logs: [], settings: {}, metrics: [], media: [], users: [], apiKeys: [], sessions: [], channels: [], comments: [] };
 const OWNER_ID = 'owner';
 const uid = () => crypto.randomUUID();
 const now = () => new Date().toISOString();
@@ -122,6 +122,13 @@ async function ensureSchema(env) {
       prefix TEXT NOT NULL, name TEXT, created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT)`,
     `CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
       created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT)`,
+    `CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, post_id TEXT NOT NULL,
+      platform TEXT NOT NULL, external_id TEXT NOT NULL, external_cid TEXT,
+      parent_external_id TEXT, root_external_id TEXT, root_cid TEXT,
+      author_handle TEXT, author_name TEXT, body TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new',
+      reply_body TEXT, reply_external_id TEXT, replied_at TEXT, updated_at TEXT NOT NULL,
+      UNIQUE(user_id, platform, external_id))`,
     `CREATE TABLE IF NOT EXISTS channel_connections (user_id TEXT NOT NULL, platform TEXT NOT NULL,
       handle TEXT NOT NULL, secret_encrypted TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT,
       external_user_id TEXT, expires_at TEXT, status TEXT NOT NULL DEFAULT 'connected',
@@ -148,6 +155,8 @@ async function ensureSchema(env) {
   await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_agent_logs_user ON agent_logs(user_id, created_at)').run();
   await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id, created_at)').run();
   await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_post_metrics_post ON post_metrics(post_id, fetched_at)').run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_comments_user_status ON comments(user_id, status, created_at)').run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_comments_post ON comments(post_id, platform)').run();
   for (const table of ['posts', 'media', 'agent_logs']) {
     await env.DB.prepare(`UPDATE ${table} SET user_id='owner' WHERE user_id IS NULL OR user_id=''`).run();
   }
@@ -387,9 +396,14 @@ async function disconnectChannel(env, userId, platform) {
 // external_user_id=Threads user id, expires_at tracked, status flips to
 // 'needs_reconnect' when refresh fails). Until THREADS_APP_ID/SECRET are set
 // (Meta app not created yet) everything degrades with THREADS_NOT_CONFIGURED.
-const THREADS_GRAPH = 'https://graph.threads.net';
+const THREADS_GRAPH = 'https://graph.threads.com';
 const THREADS_DEFAULT_REDIRECT = 'https://loopcast.qq596337481.workers.dev/auth/threads/callback';
-const THREADS_SCOPES = 'threads_basic,threads_content_publish,threads_manage_insights';
+// Reply inbox needs two extra permissions: threads_read_replies (GET
+// /{media-id}/replies) and threads_manage_replies (POST reply container
+// with reply_to_id). They must also be added in the Meta app dashboard;
+// existing tokens without them degrade with THREADS_REPLIES_PERMISSION_REQUIRED
+// until the user reconnects.
+const THREADS_SCOPES = 'threads_basic,threads_content_publish,threads_manage_insights,threads_read_replies,threads_manage_replies';
 const THREADS_TEXT_LIMIT = 500;
 const threadsConfigured = (env) => Boolean(env.THREADS_APP_ID && env.THREADS_APP_SECRET);
 const threadsRedirectUri = (env) => env.THREADS_REDIRECT_URI || THREADS_DEFAULT_REDIRECT;
@@ -440,7 +454,7 @@ async function threadsAuthorizeUrl(env, user) {
     client_id: env.THREADS_APP_ID, redirect_uri: threadsRedirectUri(env),
     scope: THREADS_SCOPES, response_type: 'code', state: await makeThreadsState(env, user)
   });
-  return 'https://threads.net/oauth/authorize?' + qs.toString();
+  return 'https://www.threads.com/oauth/authorize?' + qs.toString();
 }
 async function saveChannelConnection(env, row) {
   row.updated_at = now();
@@ -1054,6 +1068,7 @@ async function platformStatus(env, userId = OWNER_ID) {
     handle: tConn ? tConn.handle : null, username: tConn ? tConn.handle : null,
     expires_at: tConn ? (tConn.expires_at || null) : null,
     needs_reconnect: Boolean(tConn && tConn.status === 'needs_reconnect'),
+    comments_note: 'Comment inbox/replies need threads_read_replies + threads_manage_replies; if replies fail with a permission error, add both permissions in the Meta app and reconnect Threads.',
     note: !tConfigured ? 'Beta — setup pending: Meta app not configured yet (THREADS_NOT_CONFIGURED)'
       : tConn && tConn.status === 'needs_reconnect' ? 'Beta — token expired, reconnect Threads below'
       : tConnected ? 'Beta — connected as @' + tConn.handle + (tConn.expires_at ? ', token expires ' + tConn.expires_at.slice(0, 10) : '')
@@ -1466,6 +1481,312 @@ async function dailyReport(env, userId = OWNER_ID) {
   };
 }
 
+// ---- Comment inbox + replies ----
+// Only comments on the user's OWN published posts are synced. Bluesky reads
+// via the public getPostThread API (no auth); Threads reads via
+// GET /v1.0/{media-id}/replies, which requires threads_read_replies, and
+// replies via a container with reply_to_id, which requires
+// threads_manage_replies (+ threads_content_publish). Tokens granted before
+// those scopes were added fail with a permission error: sync/reply then
+// degrade with THREADS_REPLIES_PERMISSION_REQUIRED instead of pretending.
+// Status flow: new -> drafted (agent reply waiting for human approval in
+// review/manual mode, or sensitive content) -> replied; or ignored.
+// Dedupe: UNIQUE(user_id, platform, external_id); re-sync never overwrites
+// status/reply state.
+const COMMENT_STATUSES = ['new', 'drafted', 'replied', 'ignored'];
+function decorateComment(c) {
+  if (!c) return c;
+  const { user_id, ...pub } = c;
+  return pub;
+}
+async function listComments(env, userId, filter = {}) {
+  let rows;
+  if (!env.DB) rows = memory.comments.filter(c => c.user_id === userId);
+  else {
+    await ensureSchema(env);
+    rows = (await env.DB.prepare('SELECT * FROM comments WHERE user_id=? ORDER BY created_at DESC LIMIT 200').bind(userId).all()).results;
+  }
+  if (filter.status) rows = rows.filter(c => c.status === filter.status);
+  if (filter.platform) rows = rows.filter(c => c.platform === filter.platform);
+  return rows.slice().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).map(c => decorateComment({ ...c }));
+}
+async function getComment(env, id, userId) {
+  if (!env.DB) return memory.comments.find(c => c.id === id && c.user_id === userId) || null;
+  await ensureSchema(env);
+  return env.DB.prepare('SELECT * FROM comments WHERE id=? AND user_id=?').bind(id, userId).first();
+}
+async function saveComment(env, c) {
+  c.updated_at = now();
+  if (!env.DB) {
+    const i = memory.comments.findIndex(x => x.id === c.id);
+    if (i >= 0) memory.comments[i] = { ...c }; else memory.comments.unshift({ ...c });
+    return c;
+  }
+  await ensureSchema(env);
+  await env.DB.prepare(`INSERT INTO comments(id,user_id,post_id,platform,external_id,external_cid,parent_external_id,root_external_id,root_cid,author_handle,author_name,body,created_at,status,reply_body,reply_external_id,replied_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET external_cid=excluded.external_cid,
+    parent_external_id=excluded.parent_external_id, root_external_id=excluded.root_external_id, root_cid=excluded.root_cid,
+    author_handle=excluded.author_handle, author_name=excluded.author_name, body=excluded.body,
+    status=excluded.status, reply_body=excluded.reply_body, reply_external_id=excluded.reply_external_id,
+    replied_at=excluded.replied_at, updated_at=excluded.updated_at WHERE comments.user_id=excluded.user_id`)
+    .bind(c.id, c.user_id, c.post_id, c.platform, c.external_id, c.external_cid || null,
+      c.parent_external_id || null, c.root_external_id || null, c.root_cid || null,
+      c.author_handle || null, c.author_name || null, c.body || '', c.created_at, c.status,
+      c.reply_body || null, c.reply_external_id || null, c.replied_at || null, c.updated_at).run();
+  return c;
+}
+// Insert a synced comment or refresh its content fields; returns true when new.
+async function upsertSyncedComment(env, incoming) {
+  let existing = null;
+  if (!env.DB) existing = memory.comments.find(c => c.user_id === incoming.user_id && c.platform === incoming.platform && c.external_id === incoming.external_id) || null;
+  else {
+    await ensureSchema(env);
+    existing = await env.DB.prepare('SELECT * FROM comments WHERE user_id=? AND platform=? AND external_id=?')
+      .bind(incoming.user_id, incoming.platform, incoming.external_id).first();
+  }
+  if (existing) {
+    // Keep human/agent state (status, draft, reply receipt); refresh content.
+    await saveComment(env, { ...existing,
+      external_cid: incoming.external_cid || existing.external_cid,
+      parent_external_id: incoming.parent_external_id || existing.parent_external_id,
+      root_external_id: incoming.root_external_id || existing.root_external_id,
+      root_cid: incoming.root_cid || existing.root_cid,
+      author_handle: incoming.author_handle || existing.author_handle,
+      author_name: incoming.author_name || existing.author_name,
+      body: incoming.body || existing.body });
+    return false;
+  }
+  await saveComment(env, { ...incoming, id: uid(), status: 'new', reply_body: null, reply_external_id: null, replied_at: null, updated_at: now() });
+  return true;
+}
+function threadsPermissionError(message) {
+  return /permission|scope|oauth|(#10)|(#200)|not authorized|unauthorized/i.test(String(message || ''));
+}
+async function syncBlueskyComments(env, post, rootUri) {
+  const qs = new URLSearchParams({ uri: rootUri, depth: '10', parentHeight: '0' });
+  const res = await fetch('https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?' + qs.toString());
+  if (!res.ok) throw new Error('Bluesky public API getPostThread ' + res.status);
+  const data = await res.json();
+  const thread = data.thread || {};
+  const rootPost = thread.post || {};
+  const rootDid = String(rootUri).match(/^at:\/\/([^/]+)\//)?.[1] || (rootPost.author && rootPost.author.did);
+  let found = 0, created = 0;
+  const walk = async (node, parentUri) => {
+    for (const child of (node && node.replies) || []) {
+      const cp = child && child.post;
+      if (!cp || !cp.uri) continue;
+      const author = cp.author || {};
+      // Skip the post owner's own replies (including replies we sent).
+      if (!(rootDid && author.did === rootDid)) {
+        found++;
+        const rec = cp.record || {};
+        const isNew = await upsertSyncedComment(env, {
+          user_id: post.user_id || OWNER_ID, post_id: post.id, platform: 'bluesky',
+          external_id: cp.uri, external_cid: cp.cid || null,
+          parent_external_id: (rec.reply && rec.reply.parent && rec.reply.parent.uri) || parentUri,
+          root_external_id: (rec.reply && rec.reply.root && rec.reply.root.uri) || rootUri,
+          root_cid: (rec.reply && rec.reply.root && rec.reply.root.cid) || rootPost.cid || null,
+          author_handle: author.handle || null, author_name: author.displayName || null,
+          body: String(rec.text || ''), created_at: rec.createdAt || cp.indexedAt || now()
+        });
+        if (isNew) created++;
+      }
+      await walk(child, cp.uri);
+    }
+  };
+  await walk(thread, rootUri);
+  return { found, created };
+}
+async function syncThreadsComments(env, post, mediaId) {
+  const creds = await threadsCredentials(env, post.user_id || OWNER_ID).catch(e => { throw e; });
+  if (!creds) {
+    return { found: 0, created: 0, skipped: true,
+      error: threadsConfigured(env)
+        ? 'THREADS_NOT_CONNECTED: connect Threads in Settings to sync comments'
+        : 'THREADS_NOT_CONFIGURED: Threads app is not set up yet' };
+  }
+  const qs = new URLSearchParams({
+    fields: 'id,text,username,timestamp,root_post,replied_to,is_reply,is_reply_owned_by_me,hide_status',
+    reverse: 'false', access_token: creds.access_token
+  });
+  const res = await fetch(THREADS_GRAPH + '/v1.0/' + encodeURIComponent(mediaId) + '/replies?' + qs.toString());
+  if (!res.ok) {
+    const err = await threadsGraphError(res, 'replies fetch');
+    if (threadsPermissionError(err.message)) {
+      return { found: 0, created: 0, skipped: true, permission_required: true,
+        error: 'THREADS_REPLIES_PERMISSION_REQUIRED: reading Threads replies needs the threads_read_replies permission; add it (and threads_manage_replies for replying) in the Meta app, then reconnect Threads. Detail: ' + err.message };
+    }
+    throw err;
+  }
+  const data = await res.json();
+  let found = 0, created = 0;
+  for (const item of data.data || []) {
+    if (!item || !item.id) continue;
+    if (item.is_reply_owned_by_me || (item.username && creds.username && item.username === creds.username)) continue;
+    found++;
+    const isNew = await upsertSyncedComment(env, {
+      user_id: post.user_id || OWNER_ID, post_id: post.id, platform: 'threads',
+      external_id: String(item.id), external_cid: null,
+      parent_external_id: item.replied_to ? String(item.replied_to.id || item.replied_to) : mediaId,
+      root_external_id: item.root_post ? String(item.root_post.id || item.root_post) : mediaId,
+      root_cid: null,
+      author_handle: item.username || null, author_name: item.username || null,
+      body: String(item.text || ''), created_at: item.timestamp || now()
+    });
+    if (isNew) created++;
+  }
+  return { found, created };
+}
+async function syncComments(env, userId = null) {
+  const posts = (await listPosts(env, userId)).filter(p => p.status === 'published');
+  const results = [];
+  let found = 0, created = 0, checked = 0;
+  for (const p of posts) {
+    const ids = p.external_ids && typeof p.external_ids === 'object' ? p.external_ids : {};
+    const bskyUri = ids.bluesky || (String(p.external_id || '').startsWith('at://') ? p.external_id : null);
+    if (bskyUri) {
+      checked++;
+      try {
+        const r = await syncBlueskyComments(env, p, bskyUri);
+        found += r.found; created += r.created;
+        results.push({ post_id: p.id, platform: 'bluesky', ok: true, ...r });
+      } catch (e) { results.push({ post_id: p.id, platform: 'bluesky', ok: false, error: String(e.message || e) }); }
+    }
+    if (ids.threads) {
+      checked++;
+      try {
+        const r = await syncThreadsComments(env, p, ids.threads);
+        found += r.found; created += r.created;
+        results.push({ post_id: p.id, platform: 'threads', ok: !r.skipped, ...r });
+      } catch (e) { results.push({ post_id: p.id, platform: 'threads', ok: false, error: String(e.message || e) }); }
+    }
+  }
+  if (userId) await log(env, 'comments_synced', { checked, found, created }, null, userId);
+  return { synced_at: now(), checked_posts: checked, found, created, results };
+}
+async function blueskyCidFor(uri) {
+  const res = await fetch('https://public.api.bsky.app/xrpc/app.bsky.feed.getPosts?uris=' + encodeURIComponent(uri)).catch(() => null);
+  if (!res || !res.ok) return null;
+  const data = await res.json().catch(() => ({}));
+  const post = (data.posts || [])[0];
+  return post ? post.cid || null : null;
+}
+async function sendBlueskyReply(env, comment, body) {
+  if (Array.from(body).length > 300) {
+    throw Object.assign(new Error('BLUESKY_TEXT_TOO_LONG: Bluesky replies are limited to 300 characters (this reply is ' + Array.from(body).length + ')'), { status: 400 });
+  }
+  const creds = await blueskyCredentials(env, comment.user_id);
+  if (!creds) throw Object.assign(new Error('BLUESKY_NOT_CONNECTED: connect a Bluesky handle + app password in Settings'), { status: 503 });
+  const post = await getPost(env, comment.post_id, comment.user_id);
+  const rootUri = comment.root_external_id
+    || (post && post.external_ids && post.external_ids.bluesky)
+    || (post && String(post.external_id || '').startsWith('at://') ? post.external_id : null)
+    || comment.parent_external_id || comment.external_id;
+  let rootCid = comment.root_cid || null;
+  let parentCid = comment.external_cid || null;
+  if (!rootCid) rootCid = await blueskyCidFor(rootUri);
+  if (!parentCid) parentCid = await blueskyCidFor(comment.external_id);
+  if (!rootCid || !parentCid) throw new Error('BLUESKY_REPLY_REF_MISSING: could not resolve root/parent cid for reply; sync comments again and retry');
+  const login = await fetch('https://bsky.social/xrpc/com.atproto.server.createSession', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ identifier: creds.handle, password: creds.app_password })
+  });
+  if (!login.ok) throw new Error('Bluesky login failed: ' + login.status);
+  const session = await login.json();
+  const record = {
+    $type: 'app.bsky.feed.post', text: body, createdAt: now(),
+    reply: { root: { uri: rootUri, cid: rootCid }, parent: { uri: comment.external_id, cid: parentCid } }
+  };
+  const res = await fetch('https://bsky.social/xrpc/com.atproto.repo.createRecord', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + session.accessJwt },
+    body: JSON.stringify({ repo: session.did, collection: 'app.bsky.feed.post', record })
+  });
+  if (!res.ok) throw new Error('Bluesky reply failed: ' + res.status + ' ' + (await res.text()).slice(0, 200));
+  return (await res.json()).uri;
+}
+async function sendThreadsReply(env, comment, body) {
+  validateThreadsText(body, ['threads']);
+  const creds = await threadsCredentials(env, comment.user_id);
+  if (!creds) throw Object.assign(new Error(threadsConfigured(env)
+    ? 'THREADS_NOT_CONNECTED: connect Threads in Settings'
+    : 'THREADS_NOT_CONFIGURED: Threads app is not set up yet'), { status: 503 });
+  let containerId;
+  try {
+    containerId = await threadsContainer(env, creds, { media_type: 'TEXT', text: body, reply_to_id: comment.external_id });
+  } catch (e) {
+    if (threadsPermissionError(e.message)) {
+      throw Object.assign(new Error('THREADS_REPLIES_PERMISSION_REQUIRED: replying on Threads needs the threads_manage_replies permission (plus threads_content_publish); add it in the Meta app, then reconnect Threads. Detail: ' + e.message), { status: 403 });
+    }
+    throw e;
+  }
+  await waitThreadsContainer(env, creds, containerId);
+  const pubQs = new URLSearchParams({ creation_id: containerId, access_token: creds.access_token });
+  const pubRes = await fetch(THREADS_GRAPH + '/v1.0/' + encodeURIComponent(creds.user_id) + '/threads_publish?' + pubQs.toString(), { method: 'POST' });
+  if (!pubRes.ok) {
+    const err = await threadsGraphError(pubRes, 'reply publish');
+    if (threadsPermissionError(err.message)) {
+      throw Object.assign(new Error('THREADS_REPLIES_PERMISSION_REQUIRED: replying on Threads needs the threads_manage_replies permission; add it in the Meta app, then reconnect Threads. Detail: ' + err.message), { status: 403 });
+    }
+    throw err;
+  }
+  const published = await pubRes.json();
+  if (!published.id) throw new Error('THREADS_API_ERROR: reply publish returned no id');
+  return String(published.id);
+}
+async function deliverReply(env, comment, body) {
+  const externalId = comment.platform === 'threads'
+    ? await sendThreadsReply(env, comment, body)
+    : await sendBlueskyReply(env, comment, body);
+  comment.status = 'replied';
+  comment.reply_body = body;
+  comment.reply_external_id = externalId;
+  comment.replied_at = now();
+  await saveComment(env, comment);
+  await log(env, 'comment_replied', { comment_id: comment.id, platform: comment.platform, author_handle: comment.author_handle, reply_external_id: externalId }, comment.post_id, comment.user_id);
+  return decorateComment({ ...comment });
+}
+// Agent/API submissions follow approval_mode (review/manual -> drafted for
+// human approval; auto -> send now). Sensitive replies (links/price claims)
+// always wait for a human unless the human sends/approves directly.
+// source 'ui'/'human' (console session) sends immediately.
+async function submitReply(env, id, body, source = 'api', userId = OWNER_ID, opts = {}) {
+  const text = String(body || '').trim();
+  if (!text) throw Object.assign(new Error('body is required'), { status: 400 });
+  const comment = await getComment(env, id, userId);
+  if (!comment) return null;
+  if (comment.status === 'replied') throw Object.assign(new Error('comment already replied'), { status: 409 });
+  if (comment.status === 'ignored') throw Object.assign(new Error('comment is ignored; un-ignore by syncing is not supported, reply from the platform instead'), { status: 409 });
+  const human = source === 'ui' || source === 'human';
+  const settings = await getSettings(env, userId);
+  const needsApproval = !human && (opts.draft === true || settings.approval_mode !== 'auto' || SENSITIVE.test(text));
+  if (needsApproval) {
+    comment.status = 'drafted';
+    comment.reply_body = text;
+    await saveComment(env, comment);
+    await log(env, 'comment_reply_drafted', { comment_id: comment.id, platform: comment.platform, author_handle: comment.author_handle }, comment.post_id, userId);
+    return decorateComment({ ...comment });
+  }
+  return deliverReply(env, comment, text);
+}
+async function approveCommentReply(env, id, bodyOverride, userId = OWNER_ID) {
+  const comment = await getComment(env, id, userId);
+  if (!comment) return null;
+  if (comment.status === 'replied') throw Object.assign(new Error('comment already replied'), { status: 409 });
+  const text = String(bodyOverride || comment.reply_body || '').trim();
+  if (!text) throw Object.assign(new Error('no reply draft to approve: send body with the approval or draft a reply first'), { status: 400 });
+  return deliverReply(env, comment, text);
+}
+async function ignoreComment(env, id, userId = OWNER_ID) {
+  const comment = await getComment(env, id, userId);
+  if (!comment) return null;
+  if (comment.status === 'replied') throw Object.assign(new Error('comment already replied'), { status: 409 });
+  comment.status = 'ignored';
+  await saveComment(env, comment);
+  await log(env, 'comment_ignored', { comment_id: comment.id, platform: comment.platform, author_handle: comment.author_handle }, comment.post_id, userId);
+  return decorateComment({ ...comment });
+}
+
 const TOOLS = [
   { name: 'create_post', description: 'Create and schedule a post for the personal agent hub. Channels: bluesky (300 chars) and threads (500 chars, Beta — only publishes when the user connected Threads in Settings) publish for real; other channels land manual-ready. Bodies over 500 chars with threads selected are rejected (THREADS_TEXT_TOO_LONG). For images, register an external image URL first via REST POST /api/media/url (preferred; Loopcast stores only the link) or upload via POST /api/media (KV fallback), then pass the returned ids as media_ids (max 4).', inputSchema: { type: 'object', properties: { title: { type: 'string' }, body: { type: 'string' }, channels: { type: 'array', items: { type: 'string' } }, scheduled_at: { type: 'string', description: 'ISO 8601 UTC' }, media_ids: { type: 'array', items: { type: 'string' }, description: 'Media ids from POST /api/media/url or POST /api/media, max 4' } }, required: ['body'] } },
   { name: 'list_queue', description: 'List scheduled and recent posts', inputSchema: { type: 'object', properties: {} } },
@@ -1477,7 +1798,9 @@ const TOOLS = [
   { name: 'get_post_status', description: 'Get one post status (pending_approval/scheduled/published/failed/rejected)', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
   { name: 'get_receipt', description: 'Get full lifecycle receipt (audit events) for one post', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
   { name: 'get_daily_report', description: 'Daily report: counts, last-24h published with engagement metrics, top post, upcoming, failures, recommendations. Read every morning and adjust topics/timing.', inputSchema: { type: 'object', properties: {} } },
-  { name: 'collect_metrics', description: 'Collect fresh engagement metrics (likes/reposts/replies/quotes) for published Bluesky and Threads posts now', inputSchema: { type: 'object', properties: {} } }
+  { name: 'collect_metrics', description: 'Collect fresh engagement metrics (likes/reposts/replies/quotes) for published Bluesky and Threads posts now', inputSchema: { type: 'object', properties: {} } },
+  { name: 'list_comments', description: 'List comments on the user\'s own published posts (comment inbox). Set sync=true to fetch fresh comments first (Bluesky public API; Threads needs threads_read_replies, otherwise results report THREADS_REPLIES_PERMISSION_REQUIRED). Filter by status: new, drafted (reply waiting for human approval), replied, ignored.', inputSchema: { type: 'object', properties: { status: { type: 'string', description: 'new | drafted | replied | ignored' }, platform: { type: 'string', description: 'bluesky | threads' }, sync: { type: 'boolean', description: 'Sync fresh comments before listing' } } } },
+  { name: 'reply_comment', description: 'Reply to a comment from list_comments. Follows approval_mode: in review/manual mode (or for links/price claims) the reply is saved as a draft (status drafted) for the human to approve in the console; in auto mode it sends immediately. Bluesky replies max 300 chars, Threads max 500. Never claim a drafted reply was sent.', inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'Comment id from list_comments' }, body: { type: 'string' } }, required: ['id', 'body'] } }
 ];
 
 async function mcp(env, body, user) {
@@ -1501,6 +1824,11 @@ async function mcp(env, body, user) {
     else if (name === 'get_receipt') result = (await postReceipt(env, args.id, userId)) || { error: 'not found' };
     else if (name === 'get_daily_report') result = await dailyReport(env, userId);
     else if (name === 'collect_metrics') result = await collectMetrics(env, userId);
+    else if (name === 'list_comments') {
+      const syncResult = args.sync ? await syncComments(env, userId) : null;
+      result = { comments: await listComments(env, userId, { status: args.status, platform: args.platform }), sync: syncResult };
+    }
+    else if (name === 'reply_comment') result = (await submitReply(env, args.id, args.body, 'mcp', userId)) || { error: 'not found' };
     else return json({ jsonrpc: '2.0', id: id ?? null, error: { code: -32602, message: 'Unknown tool ' + name } });
     return reply({ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] });
   }
@@ -1651,8 +1979,8 @@ export default {
         const out = await connectThreads(env, url.searchParams.get('code'), url.searchParams.get('state'));
         return new Response(null, { status: 302, headers: { location: '/app?threads=connected&handle=' + encodeURIComponent(out.handle) } });
       } catch (e) {
-        const code = (/^([A-Z_]+):/.exec(String(e.message || e)) || [])[1] || 'THREADS_CONNECT_FAILED';
-        return new Response(null, { status: 302, headers: { location: '/app?threads=error&reason=' + encodeURIComponent(code) } });
+        const detail = String(e.message || e).slice(0, 300);
+        return new Response(null, { status: 302, headers: { location: '/app?threads=error&reason=' + encodeURIComponent(detail) } });
       }
     }
     const user = await resolveUser(req, env);
@@ -1716,6 +2044,26 @@ export default {
     if (url.pathname === '/api/publish-due' && req.method === 'POST') return json(await publishDue(env, userId));
     if (url.pathname === '/api/metrics/collect' && req.method === 'POST') return json(await collectMetrics(env, userId));
     if (url.pathname === '/api/report/daily' && req.method === 'GET') return json(await dailyReport(env, userId));
+    if (url.pathname === '/api/comments' && req.method === 'GET') {
+      return json(await listComments(env, userId, { status: url.searchParams.get('status') || undefined, platform: url.searchParams.get('platform') || undefined }));
+    }
+    if (url.pathname === '/api/comments/sync' && req.method === 'POST') return json(await syncComments(env, userId));
+    const commentAct = url.pathname.match(/^\/api\/comments\/([^/]+)\/(reply|approve|ignore)$/);
+    if (commentAct && req.method === 'POST') {
+      const body = await req.json().catch(() => ({}));
+      let out = null;
+      if (commentAct[2] === 'reply') {
+        // Console session = human sending directly; API key / legacy key =
+        // agent submission, which follows approval_mode (draft in review).
+        const source = user.auth_type === 'session' ? 'ui' : 'api';
+        out = await submitReply(env, commentAct[1], body.body, body.source || source, userId, { draft: body.draft === true });
+      } else if (commentAct[2] === 'approve') {
+        out = await approveCommentReply(env, commentAct[1], body.body, userId);
+      } else {
+        out = await ignoreComment(env, commentAct[1], userId);
+      }
+      return out ? json(out) : json({ error: 'not found' }, 404);
+    }
     const act = url.pathname.match(/^\/api\/posts\/([^/]+)\/(approve|reject|receipt)$/);
     if (act && act[2] === 'receipt' && req.method === 'GET') {
       const r = await postReceipt(env, act[1], userId);
@@ -1740,6 +2088,7 @@ export default {
       if (env.DB && (mode === 'all' || mode === 'loopback')) out.loopback = await runYoutubeLoopbackCron(env, nowSec);
       if (mode === 'all' || mode === 'metrics') out.metrics = await collectMetrics(env);
       if (mode === 'all' || mode === 'threads-refresh') out.threads_refresh = await refreshExpiringThreadsTokens(env);
+      if (mode === 'all' || mode === 'comments') out.comments = await syncComments(env);
       return json(out);
     }
     const legacy = await legacyRoutes(req, env, url, user);
@@ -1764,6 +2113,7 @@ export default {
       ctx.waitUntil((async () => {
         await refreshExpiringThreadsTokens(env).catch(() => {}); // keep 60d Threads tokens alive
         await collectMetrics(env); // daily engagement snapshots feed the report
+        await syncComments(env).catch(() => {}); // daily comment inbox sync (own posts only)
         if (env.DB) await runYoutubeLoopbackCron(env, nowSec);
       })());
     } else {
