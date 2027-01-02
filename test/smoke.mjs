@@ -478,6 +478,142 @@ assert((await call('/api/auth/logout', { method: 'POST', headers: { authorizatio
 assert((await call('/api/auth/me', { headers: { authorization: 'Bearer ' + loginA.body.token } }, authEnv)).status === 401, 'logged-out session rejected');
 
 
+// Threads Beta: not-configured degrade, OAuth state, container publish,
+// 500-char validation, insights, token refresh + needs_reconnect
+const thStartNoCfg = await call('/auth/threads/start?format=json', { headers: SA }, authEnv);
+assert(thStartNoCfg.status === 503 && thStartNoCfg.body.error.includes('THREADS_NOT_CONFIGURED'), 'threads start not configured 503: ' + JSON.stringify(thStartNoCfg.body));
+const thSettingsNoCfg = await call('/api/settings', { headers: SA }, authEnv);
+const thPlatNoCfg = thSettingsNoCfg.body.platforms.find(x => x.id === 'threads');
+assert(thPlatNoCfg.connected === false && thPlatNoCfg.configured === false && thPlatNoCfg.note.includes('setup pending'), 'threads platform setup pending: ' + JSON.stringify(thPlatNoCfg));
+const thEnv = { ...authEnv, THREADS_APP_ID: 'app123', THREADS_APP_SECRET: 'app-secret', THREADS_POLL_MS: '0' };
+assert((await call('/auth/threads/start?format=json', { headers: HA }, thEnv)).status === 403, 'api key cannot start threads oauth');
+assert((await call('/auth/threads/start?format=json', {}, thEnv)).status === 401, 'threads start requires auth');
+const thStart = await call('/auth/threads/start?format=json', { headers: SA }, thEnv);
+assert(thStart.status === 200 && thStart.body.authorize_url.startsWith('https://threads.net/oauth/authorize?'), 'threads authorize url');
+const thAuthUrl = new URL(thStart.body.authorize_url);
+assert(thAuthUrl.searchParams.get('client_id') === 'app123'
+  && thAuthUrl.searchParams.get('redirect_uri') === 'https://loopcast.qq596337481.workers.dev/auth/threads/callback'
+  && thAuthUrl.searchParams.get('scope') === 'threads_basic,threads_content_publish,threads_manage_insights'
+  && thAuthUrl.searchParams.get('response_type') === 'code'
+  && thAuthUrl.searchParams.get('state').includes('.'), 'threads authorize params: ' + thStart.body.authorize_url);
+const thStartRedirect = await worker.fetch(new Request('http://localhost/auth/threads/start', { headers: SA }), thEnv, {});
+assert(thStartRedirect.status === 302 && thStartRedirect.headers.get('location').startsWith('https://threads.net/oauth/authorize?'), 'threads start 302 redirect');
+// tampered state rejected at callback (redirects to console with reason, no connect)
+const badState = thAuthUrl.searchParams.get('state').slice(0, -2) + 'xx';
+const thBadCb = await worker.fetch(new Request('http://localhost/auth/threads/callback?code=abc&state=' + encodeURIComponent(badState)), thEnv, {});
+assert(thBadCb.status === 302 && thBadCb.headers.get('location').includes('threads=error')
+  && thBadCb.headers.get('location').includes('THREADS_OAUTH_STATE_INVALID'), 'tampered state rejected');
+// mock Meta graph: code exchange, long-lived exchange, profile, container,
+// status poll, publish, permalink, insights, refresh (switchable)
+let thLongExpires = 60 * 86400, thRefreshOk = true, thCalls = [], thContainerParams = null;
+globalThis.fetch = async (url, init) => {
+  const u = String(url); thCalls.push(u);
+  if (u === 'https://graph.threads.net/oauth/access_token') {
+    const form = new URLSearchParams(init.body);
+    assert(form.get('grant_type') === 'authorization_code' && form.get('client_id') === 'app123'
+      && form.get('redirect_uri') === 'https://loopcast.qq596337481.workers.dev/auth/threads/callback', 'code exchange form');
+    return Response.json({ access_token: 'short-token', user_id: 4242 });
+  }
+  if (u.startsWith('https://graph.threads.net/access_token?')) {
+    assert(u.includes('grant_type=th_exchange_token'), 'long-lived exchange');
+    return Response.json({ access_token: 'long-token', token_type: 'bearer', expires_in: thLongExpires });
+  }
+  if (u.startsWith('https://graph.threads.net/refresh_access_token?')) {
+    assert(u.includes('grant_type=th_refresh_token'), 'refresh grant');
+    return thRefreshOk
+      ? Response.json({ access_token: 'refreshed-token', token_type: 'bearer', expires_in: 60 * 86400 })
+      : Response.json({ error: { message: 'token expired' } }, { status: 400 });
+  }
+  if (u.startsWith('https://graph.threads.net/v1.0/me?')) return Response.json({ id: '4242', username: 'alice.threads' });
+  if (/\/v1\.0\/4242\/threads\?/.test(u)) { thContainerParams = new URL(u).searchParams; return Response.json({ id: 'container1' }); }
+  if (u.startsWith('https://graph.threads.net/v1.0/container1?')) return Response.json({ status: 'FINISHED' });
+  if (/\/v1\.0\/4242\/threads_publish\?/.test(u)) {
+    assert(new URL(u).searchParams.get('creation_id') === 'container1', 'publish creation_id');
+    return Response.json({ id: 'th_post_1' });
+  }
+  if (u.startsWith('https://graph.threads.net/v1.0/th_post_1?')) return Response.json({ permalink: 'https://www.threads.net/@alice.threads/post/xyz' });
+  if (u.startsWith('https://graph.threads.net/v1.0/th_post_1/insights?')) {
+    return Response.json({ data: [
+      { name: 'likes', values: [{ value: 11 }] }, { name: 'replies', values: [{ value: 2 }] },
+      { name: 'reposts', values: [{ value: 3 }] }, { name: 'quotes', values: [{ value: 1 }] },
+      { name: 'views', values: [{ value: 500 }] }] });
+  }
+  throw new Error('unexpected threads fetch ' + u);
+};
+const thCb = await worker.fetch(new Request('http://localhost/auth/threads/callback?code=authcode&state='
+  + encodeURIComponent(thAuthUrl.searchParams.get('state'))), thEnv, {});
+assert(thCb.status === 302 && thCb.headers.get('location').includes('threads=connected')
+  && thCb.headers.get('location').includes('alice.threads'), 'threads callback connected: ' + thCb.headers.get('location'));
+const thChannels = await call('/api/channels', { headers: SA }, thEnv);
+const thConn = thChannels.body.find(c => c.platform === 'threads');
+assert(thConn && thConn.handle === 'alice.threads' && thConn.connected === true && thConn.needs_reconnect === false
+  && new Date(thConn.expires_at).getTime() > Date.now() + 59 * 86400e3
+  && !JSON.stringify(thChannels.body).includes('long-token'), 'threads channel listed, expiry ~60d, token hidden');
+const thPlat = (await call('/api/settings', { headers: SA }, thEnv)).body.platforms.find(x => x.id === 'threads');
+assert(thPlat.connected === true && thPlat.configured === true && thPlat.note.includes('Beta') && thPlat.note.includes('@alice.threads'), 'threads platform beta connected');
+// 500-char validation at create + edit; exactly 500 passes
+const thLong = await call('/api/posts', { method: 'POST', headers: HA, body: JSON.stringify({ body: 'x'.repeat(501), channels: ['threads'], source: 'agent' }) }, thEnv);
+assert(thLong.status === 400 && thLong.body.error.includes('THREADS_TEXT_TOO_LONG'), 'threads 501 chars rejected');
+const thExact = await call('/api/posts', { method: 'POST', headers: SA, body: JSON.stringify({ title: 'exact', body: 'y'.repeat(500), channels: ['threads'], scheduled_at: '2027-03-01T09:00:00.000Z', source: 'ui' }) }, thEnv);
+assert(thExact.status === 201, 'threads 500 chars accepted');
+assert((await call('/api/posts/' + thExact.body.id, { method: 'PATCH', headers: SA, body: JSON.stringify({ body: 'z'.repeat(501), source: 'ui' }) }, thEnv)).status === 400, 'threads edit over limit 400');
+await call('/api/posts/' + thExact.body.id, { method: 'DELETE', headers: SA }, thEnv);
+// publish image post to Threads: KV media -> public /api/media URL
+const thPost = await call('/api/posts', { method: 'POST', headers: SA, body: JSON.stringify({ title: 'threads img', body: 'hello threads', channels: ['threads'], media_ids: [upA.body.id], scheduled_at: new Date(Date.now() - 60e3).toISOString(), source: 'ui' }) }, thEnv);
+assert(thPost.status === 201 && thPost.body.status === 'scheduled', 'threads post scheduled');
+thCalls = [];
+const thDue = await call('/api/publish-due', { method: 'POST', headers: HA }, thEnv);
+const thPub = thDue.body.find(x => x.id === thPost.body.id);
+assert(thPub && thPub.status === 'published' && thPub.external_id === 'th_post_1'
+  && thPub.external_ids.threads === 'th_post_1'
+  && thPub.external_ids.threads_url === 'https://www.threads.net/@alice.threads/post/xyz',
+  'threads published with receipt ids: ' + JSON.stringify(thPub));
+assert(thContainerParams.get('media_type') === 'IMAGE' && thContainerParams.get('text') === 'hello threads'
+  && thContainerParams.get('image_url') === 'https://loopcast.qq596337481.workers.dev/api/media/' + upA.body.id,
+  'threads container image_url public: ' + thContainerParams.get('image_url'));
+const thReceipt = await call('/api/posts/' + thPost.body.id + '/receipt', { headers: HA }, thEnv);
+assert(thReceipt.body.events.some(e => e.action === 'published' && e.detail.includes('th_post_1')), 'threads receipt event');
+// insights via collect + daily report external_url
+const thCollected = await call('/api/metrics/collect', { method: 'POST', headers: HA }, thEnv);
+const thMetric = thCollected.body.results.find(r => r.post_id === thPost.body.id);
+assert(thMetric && thMetric.ok && thMetric.platform === 'threads' && thMetric.likes === 11 && thMetric.engagement === 17,
+  'threads insights collected: ' + JSON.stringify(thCollected.body.results));
+const thReport = await call('/api/report/daily', { headers: HA }, thEnv);
+const thRp = thReport.body.published_last_24h.find(x => x.id === thPost.body.id);
+assert(thRp && thRp.external_url === 'https://www.threads.net/@alice.threads/post/xyz' && thRp.metrics.likes === 11, 'report threads url+metrics');
+// token refresh sweep: bob connects with 1h expiry, cron refresh extends it
+thLongExpires = 3600;
+const bobStart = await call('/auth/threads/start?format=json', { headers: SB }, thEnv);
+const bobState = new URL(bobStart.body.authorize_url).searchParams.get('state');
+const bobCb = await worker.fetch(new Request('http://localhost/auth/threads/callback?code=authcode&state=' + encodeURIComponent(bobState)), thEnv, {});
+assert(bobCb.status === 302 && bobCb.headers.get('location').includes('threads=connected'), 'bob threads connected short expiry');
+const bobBefore = (await call('/api/channels', { headers: SB }, thEnv)).body.find(c => c.platform === 'threads');
+assert(new Date(bobBefore.expires_at).getTime() < Date.now() + 2 * 3600e3, 'bob token expires soon');
+const sweep = await call('/api/cron/run?mode=threads-refresh', { method: 'POST', headers: H }, thEnv);
+assert(sweep.status === 200 && sweep.body.threads_refresh.refreshed >= 1, 'refresh sweep: ' + JSON.stringify(sweep.body));
+const bobAfter = (await call('/api/channels', { headers: SB }, thEnv)).body.find(c => c.platform === 'threads');
+assert(new Date(bobAfter.expires_at).getTime() > Date.now() + 59 * 86400e3 && bobAfter.connected === true, 'bob token refreshed to ~60d');
+// refresh failure -> needs_reconnect (dave)
+const regD = await call('/api/auth/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'dave@example.com', password: 'dave-password' }) }, thEnv);
+const SD = { 'content-type': 'application/json', authorization: 'Bearer ' + regD.body.token };
+const daveStart = await call('/auth/threads/start?format=json', { headers: SD }, thEnv);
+const daveState = new URL(daveStart.body.authorize_url).searchParams.get('state');
+await worker.fetch(new Request('http://localhost/auth/threads/callback?code=authcode&state=' + encodeURIComponent(daveState)), thEnv, {});
+thRefreshOk = false;
+const sweep2 = await call('/api/cron/run?mode=threads-refresh', { method: 'POST', headers: H }, thEnv);
+assert(sweep2.body.threads_refresh.needs_reconnect >= 1, 'refresh failure counted: ' + JSON.stringify(sweep2.body));
+const daveConn = (await call('/api/channels', { headers: SD }, thEnv)).body.find(c => c.platform === 'threads');
+assert(daveConn.needs_reconnect === true && daveConn.connected === false, 'dave needs_reconnect flagged');
+const davePlat = (await call('/api/settings', { headers: SD }, thEnv)).body.platforms.find(x => x.id === 'threads');
+assert(davePlat.needs_reconnect === true && davePlat.note.includes('reconnect'), 'dave platform reconnect note');
+thRefreshOk = true; thLongExpires = 60 * 86400;
+globalThis.fetch = realFetch;
+// disconnect threads (session only, isolation)
+assert((await call('/api/channels/threads', { method: 'DELETE', headers: HA }, thEnv)).status === 403, 'api key cannot disconnect threads');
+assert((await call('/api/channels/threads', { method: 'DELETE', headers: SB }, thEnv)).status === 200, 'bob disconnects own threads');
+assert(!(await call('/api/channels', { headers: SB }, thEnv)).body.some(c => c.platform === 'threads'), 'bob threads gone');
+
+
 // MCP tools/list (11), update_post, delete_post, get_post_status, get_receipt, get_daily_report, notification 202
 const tools = await call('/mcp', { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
 assert(tools.body.result.tools.length === 11, 'mcp 11 tools, got ' + tools.body.result.tools.length);
@@ -518,7 +654,7 @@ for (const marker of ['Your AI Agent posts. You approve.', 'Tell Your <span>AI A
   'id="classicDemo"', 'drag-card', 'setMode', 'requestAnimationFrame', 'prefers-reduced-motion',
   'href="/app"', 'Open console',
   'id="features"', 'id="how"', 'id="platforms"', 'id="pricing"', 'id="faq"', 'id="connect"',
-  'Bluesky <span class="badge">Live</span>', 'Coming soon', 'Permissions &amp; approval',
+  'Bluesky <span class="badge">Live</span>', 'Threads <span class="badge soon">Beta</span>', 'Coming soon', 'Permissions &amp; approval',
   'Drag-and-drop calendar', 'Publish receipts', 'Daily report feedback loop',
   'Connect your agent', 'mcpServers', 'YOUR_API_KEY', 'Early-access pricing', 'Registration is open for early access', 'How do I get an API key?',
   '$0', '$9', '$19', 'no checkout', 'prefers-reduced-motion', '#2563EB', '#EA580C']) {
@@ -533,6 +669,7 @@ for (const marker of ['id="keyInput"', 'id="connectBtn"', 'id="disconnectBtn"', 
   'id="authTabs"', 'data-auth="login"', 'data-auth="register"', 'data-auth="apikey"', 'id="emailInput"', 'id="passwordInput"', 'id="authSubmitBtn"',
   'id="newKeyPanel"', 'id="newKeyValue"', 'id="copyNewKeyBtn"', 'shown', 'id="keyList"', 'id="createKeyBtn"', 'id="mcpConfig"', 'loadKeys', 'createKey',
   'id="bskyHandle"', 'id="bskyAppPassword"', 'id="bskyConnectBtn"', 'id="bskyDisconnectBtn"', 'connectBluesky', 'loopcast_session',
+  'id="threadsConnectBtn"', 'id="threadsDisconnectBtn"', 'connectThreads', 'disconnectThreads', 'Threads (Beta, 500 chars)', '/auth/threads/start?format=json',
   'id="week"', 'No posts this day', 'id="statPending"', 'id="statScheduled"', 'id="statPublished"', 'id="statFailed"',
   'data-tab="calendar"', 'data-tab="approval"', 'data-tab="create"', 'data-tab="report"', 'data-tab="logs"', 'data-tab="settings"', 'data-tab="connect"',
   'Daily report', 'id="collectBtn"', 'Collect metrics now', 'id="reportBody"', 'id="reportSummary"', 'loadReport', 'collectMetricsNow',
@@ -551,4 +688,4 @@ for (const marker of ['id="keyInput"', 'id="connectBtn"', 'id="disconnectBtn"', 
 }
 assert(!html.includes("onclick=\"approvePost(\\'"), 'ui approve onclick quoting bug fixed');
 
-console.log('smoke ok: multi-user register/login/keys/isolation/bluesky-connect,  landing homepage + /app console routing, fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, metrics+report, layered media url+kv image publish, edit/delete + approval re-check + published guards, MCP x11, legacy guard, console UI');
+console.log('smoke ok: multi-user register/login/keys/isolation/bluesky-connect, threads-beta oauth/container/500-char/insights/refresh,  landing homepage + /app console routing, fail-closed auth, approval flow, sensitive rule, daily cap, settings override, receipt, metrics+report, layered media url+kv image publish, edit/delete + approval re-check + published guards, MCP x11, legacy guard, console UI');
