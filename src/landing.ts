@@ -301,7 +301,7 @@ footer .brand-name{color:#fff}
 <p>Publish to your channels</p>
 <div class="platform-row">
 <span class="platform">Bluesky <span class="badge">Live</span></span>
-<span class="platform">Threads <span class="badge soon">Coming soon</span></span>
+<span class="platform">Threads <span class="badge soon">Beta</span></span>
 <span class="platform">X <span class="badge soon">Coming soon</span></span>
 <span class="platform">Instagram <span class="badge soon">Coming soon</span></span>
 <span class="platform">Facebook <span class="badge soon">Coming soon</span></span>
@@ -440,7 +440,7 @@ footer .brand-name{color:#fff}
 <h2>Questions, answered honestly</h2>
 <div class="faq">
 <details><summary>Which platforms can I post to today?</summary>
-<p>Bluesky is live, including image posts. Threads, X, Instagram, Facebook, TikTok and YouTube are in the queue and marked &ldquo;coming soon&rdquo; until each one truly publishes &mdash; we would rather label honestly than fake a logo wall.</p></details>
+<p>Bluesky is live, including image posts. Threads is in Beta: the integration is built (OAuth connect, 500-character posts, image posts, receipts and insights) and opens once our Meta app setup and review complete &mdash; until then it is labelled Beta, not Live. X, Instagram, Facebook, TikTok and YouTube are in the queue and marked &ldquo;coming soon&rdquo; until each one truly publishes &mdash; we would rather label honestly than fake a logo wall.</p></details>
 <details><summary>Which AI agents work with Loopcast?</summary>
 <p>Any agent that can call an MCP server or a REST API &mdash; for example Claude Code, Cursor or OpenClaw. The skill pack in the console teaches your agent the create &rarr; approve &rarr; publish &rarr; report workflow.</p></details>
 <details><summary>I only have a rough idea &mdash; who writes the post?</summary>

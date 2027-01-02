@@ -210,7 +210,7 @@ code{background:var(--color-muted);color:var(--color-navy);padding:2px 7px;borde
 <label>Channels</label>
 <div class="checks">
 <label><input type="checkbox" name="channel" value="bluesky" checked> Bluesky</label>
-<label><input type="checkbox" name="channel" value="threads"> Threads</label>
+<label><input type="checkbox" name="channel" value="threads"> Threads (Beta, 500 chars)</label>
 <label><input type="checkbox" name="channel" value="x"> X</label>
 </div>
 <label for="postImageUrl">Image URL (preferred — your agent/host keeps the file, Loopcast stores only the link)</label>
@@ -271,6 +271,10 @@ code{background:var(--color-muted);color:var(--color-navy);padding:2px 7px;borde
 <input type="password" id="bskyAppPassword" placeholder="xxxx-xxxx-xxxx-xxxx" autocomplete="off">
 <div class="bar"><button class="primary" id="bskyConnectBtn">Connect Bluesky</button>
 <button class="danger" id="bskyDisconnectBtn">Disconnect Bluesky</button><span id="bskyMsg"></span></div>
+<h3>Connect Threads <span class="badge">Beta</span></h3>
+<p class="sub" id="threadsStatus">Threads publishing is in Beta: it works once the Meta app is set up and you connect your account here (OAuth, no password shared). Until then this stays &ldquo;setup pending&rdquo; and Threads posts wait instead of publishing. Posts are limited to 500 characters; images are fetched by Threads from a public URL.</p>
+<div class="bar"><button class="primary" id="threadsConnectBtn">Connect Threads</button>
+<button class="danger" id="threadsDisconnectBtn">Disconnect Threads</button><span id="threadsMsg"></span></div>
 </div>
 </section>
 
@@ -307,7 +311,7 @@ code{background:var(--color-muted);color:var(--color-navy);padding:2px 7px;borde
 <label>Channels</label>
 <div class="checks" id="editChannels">
 <label><input type="checkbox" name="editChannel" value="bluesky"> Bluesky</label>
-<label><input type="checkbox" name="editChannel" value="threads"> Threads</label>
+<label><input type="checkbox" name="editChannel" value="threads"> Threads (Beta, 500 chars)</label>
 <label><input type="checkbox" name="editChannel" value="x"> X</label>
 <label><input type="checkbox" name="editChannel" value="instagram"> Instagram</label>
 <label><input type="checkbox" name="editChannel" value="facebook"> Facebook</label>
@@ -602,13 +606,13 @@ async function loadReport(){
   +'<p>Last 24h engagement: <b>'+(t.likes||0)+' likes · '+(t.reposts||0)+' reposts · '+(t.replies||0)+' replies · '+(t.quotes||0)+' quotes</b></p>';
  if(r.top_post){
   html+='<p>Top post: <b>'+esc(r.top_post.title)+'</b> ('+r.top_post.metrics.engagement+' engagement)'
-   +(r.top_post.external_url?' — <a href="'+esc(r.top_post.external_url)+'" target="_blank" rel="noopener">view on Bluesky</a>':'')+'</p>';
+   +(r.top_post.external_url?' — <a href="'+esc(r.top_post.external_url)+'" target="_blank" rel="noopener">view post</a>':'')+'</p>';
  }
  html+=reportList('Published last 24h',r.published_last_24h||[],function(p){
   var m=p.metrics;
   return '<div class="queue-item"><p><b>'+esc(p.title)+'</b></p><p class="sub">'
    +(m?m.likes+' likes · '+m.reposts+' reposts · '+m.replies+' replies · '+m.quotes+' quotes':'no metrics yet — collect now')
-   +(p.external_url?' · <a href="'+esc(p.external_url)+'" target="_blank" rel="noopener">Bluesky</a>':'')+'</p></div>';
+   +(p.external_url?' · <a href="'+esc(p.external_url)+'" target="_blank" rel="noopener">view</a>':'')+'</p></div>';
  });
  html+=reportList('Upcoming next 24h',r.upcoming_next_24h||[],function(p){
   return '<div class="queue-item"><p><b>'+esc(p.title)+'</b></p><p class="sub">'+esc(new Date(p.scheduled_at).toLocaleString())+' · '+esc((p.channels||[]).join(', '))+'</p></div>';
@@ -727,7 +731,29 @@ async function loadChannels(){
   var channels=await (await api('/api/channels')).json();
   var bsky=channels.find(function(c){return c.platform==='bluesky'});
   if(bsky){$('bskyHandle').value=bsky.handle;$('bskyMsg').textContent='Connected as '+bsky.handle+(bsky.source==='env'?' (owner env connection)':'')+'.'}
+  var th=channels.find(function(c){return c.platform==='threads'});
+  if(th){
+   $('threadsMsg').textContent=th.needs_reconnect
+    ? 'Token expired for @'+th.handle+' — reconnect Threads.'
+    : 'Connected as @'+th.handle+(th.expires_at?' (token expires '+new Date(th.expires_at).toLocaleDateString()+', auto-refreshed)':'')+'.';
+  }
  }catch(e){}
+}
+async function connectThreads(){
+ try{
+  if(!sessionToken()){$('threadsMsg').textContent='Log in with email + password first (API keys cannot connect channels).';return}
+  var out=await (await api('/auth/threads/start?format=json')).json();
+  if(out.authorize_url){location.href=out.authorize_url;return}
+  $('threadsMsg').textContent='Threads setup pending.';
+ }catch(e){$('threadsMsg').textContent=String(e.message||e)}
+}
+async function disconnectThreads(){
+ if(!confirm('Disconnect Threads? Scheduled Threads posts will wait until you reconnect.'))return;
+ try{
+  await api('/api/channels/threads',{method:'DELETE'});
+  $('threadsMsg').textContent='Disconnected.';
+  await loadSettings();
+ }catch(e){$('threadsMsg').textContent=String(e.message||e)}
 }
 async function connectBluesky(){
  try{
@@ -796,6 +822,8 @@ $('copyNewKeyBtn').addEventListener('click',function(){
 $('createKeyBtn').addEventListener('click',createKey);
 $('bskyConnectBtn').addEventListener('click',connectBluesky);
 $('bskyDisconnectBtn').addEventListener('click',disconnectBluesky);
+$('threadsConnectBtn').addEventListener('click',connectThreads);
+$('threadsDisconnectBtn').addEventListener('click',disconnectThreads);
 $('connectBtn').addEventListener('click',connect);
 $('keyInput').addEventListener('keydown',function(e){if(e.key==='Enter')connect()});
 $('disconnectBtn').addEventListener('click',disconnect);
@@ -848,6 +876,10 @@ $('reportRefreshBtn').addEventListener('click',function(){loadReport().catch(fun
  $('restEndpoint').textContent='POST '+location.origin+'/api/posts';
  $('mcpConfig').textContent=JSON.stringify({mcpServers:{loopcast:{url:location.origin+'/mcp',headers:{'x-api-key':'YOUR_API_KEY'}}}},null,2);
  setAuthMode('login');
+ var qs=new URLSearchParams(location.search);
+ if(qs.get('threads')==='connected'){switchTab('settings');setMsg('Threads connected'+(qs.get('handle')?' as @'+qs.get('handle'):'')+'.');}
+ if(qs.get('threads')==='error'){switchTab('settings');$('threadsMsg').textContent='Threads connect failed: '+(qs.get('reason')||'unknown')+'.';}
+ if(qs.get('threads'))history.replaceState(null,'','/app');
  var d=new Date(Date.now()+3600e3);
  d.setMinutes(d.getMinutes()-d.getTimezoneOffset());
  $('postWhen').value=d.toISOString().slice(0,16);
